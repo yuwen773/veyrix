@@ -15,7 +15,7 @@
 只解决一件事：**Windows 校园网后台自愈重连**——开机无人值守、断网自动拉回主校园 Wi-Fi、Dr.COM 认证失效自动重新登录。
 
 - 单一原生可执行文件 `veyrix.exe`（内嵌品牌图标与版本信息），零 .NET / PowerShell 7 / Node / WebView2 / GUI 依赖。
-- 网卡级硬绑定（`IP_UNICAST_IF` + `bind` + 三级 DNS 含跨厂商 DoH `223.5.5.5` / `1.12.12.12`），绕过 Mihomo、nekotun 等 TUN 代理干扰。
+- 网卡级硬绑定（`IP_UNICAST_IF` + `bind` + 三级 DNS 含跨厂商 DoH `223.5.5.5` / `1.1.1.1`），绕过 Mihomo、nekotun 等 TUN 代理干扰。
 - 自动拉回主校园 SSID，支持 `ignore_profiles` 礼让手机热点等外部网络。
 - 密码仅以 Windows DPAPI（`LocalMachine`）密文存于受限目录，绝不写入日志或状态文件。
 - 本文件是**权威使用说明**。当前阶段状态、验证证据与未完成项见 [HANDOFF.md](HANDOFF.md)，品牌视觉规范见 [docs/BRAND.md](docs/BRAND.md)。
@@ -29,7 +29,7 @@
 | 系统 | Windows 10 / 11 x64 |
 | 权限 | `setup`、`install`、`uninstall`、`migrate-state`、`reconnect`、`pause`、`resume`、`unblock`、`run` 需要管理员终端；`status`、`diagnose`、`wifi`、`logs` 普通用户即可 |
 | 依赖 | 无。服务只使用 Windows 原生 API |
-| 源码构建 | Rust stable；本机使用 GNU 工具链 + WinLibs `windres`（见第 9 节） |
+| 源码构建 | Rust 1.100.0；Windows GNU 工具链 + WinLibs `windres`（见第 9 节） |
 
 ---
 
@@ -38,10 +38,10 @@
 ```powershell
 # 1. 先在 Windows 中连接一次校园 Wi-Fi，确保配置已保存
 # 2. 管理员终端：交互式选择主校园 Wi-Fi、拉回策略、礼让名单与账号密码
-& "C:\Program Files\Veyrix\veyrix.exe" setup
+& ".\veyrix.exe" setup
 
 # 3. 管理员终端：安装并启动服务 Veyrix
-& "C:\Program Files\Veyrix\veyrix.exe" install
+& ".\veyrix.exe" install
 
 # 4. 日常查看（普通终端即可）
 & "C:\Program Files\Veyrix\veyrix.exe" status
@@ -66,14 +66,15 @@
 | `uninstall` | 停止并删除服务 `Veyrix`；默认保留配置、凭据与日志 | 是 |
 | `uninstall --purge` | 同时删除数据目录（受固定目标/递归无重解析点/所有者三道校验） | 是 |
 | `migrate-state` | 将过渡版 `AutoNetGuard` 的安全暂停、待决提交与断线额度保守迁移至 `Veyrix` | 是 |
+| `migrate-state --to-legacy` | 两边停写后将安全状态回写 AutoNetGuard，校验兼容格式和回读，并保留暂停 | 是 |
 | `run` | 前台运行自愈循环（调试用，与后台服务互斥） | 是 |
 | `status` | 服务状态、旧服务冲突提示、连通性分类与上次恢复耗时 | 否 |
 | `diagnose [--profile <名称>]` | 只读诊断：Wi-Fi 链路、绑定网卡外网探测、门户前置检查 | 否 |
 | `wifi` | 列出本机已保存的 Wi-Fi 配置 | 否 |
 | `logs -n <行数>` | 查看最近日志（默认 50 行） | 否 |
-| `pause` / `resume` | 暂停 / 恢复自动恢复（2 秒内生效） | 是 |
+| `pause` / `resume` | 暂停 / 恢复自动恢复，当前守卫事务结束后生效 | 是 |
 | `unblock` | 显式解除安全认证暂停（状态文件损坏时拒绝自动解除，需人工排查） | 是 |
-| `reconnect` | 手动触发一次主校园 Wi-Fi 连接/拉回（服务运行时委托守护者统一执行，未运行时持独占租约执行） | 是 |
+| `reconnect` | 手动触发一次主校园 Wi-Fi 连接/拉回（有同目录守护者时等待动作回执，无守护者时持独占租约执行） | 是 |
 
 > `service` 是供 Windows SCM 调用的隐藏入口，请勿手动执行。
 
@@ -81,21 +82,18 @@
 
 ## 4. 安全模型
 
-- **凭据加密**：经 DPAPI `CRYPTPROTECT_LOCAL_MACHINE` 加密写入 `private\credentials.dpapi`；进程内明文与登录 URL 均使用 `zeroize` 清零；`Credentials` 的 `Debug` 输出脱敏为 `***redacted***`。
-- **写入前 ACL 闭环**：`setup` 询问密码前、`save_credentials` 落盘前、`install` 停服前均强制执行 `prepare_private_storage()`：创建目录 → 拒绝重解析点 → 收紧 ACL → **回读验证** DACL（含 `private\` 下所有既有文件）；任一步失败即拒绝写入。
-- **凭据发送写前/写后持久化**：
-  - 生产代码仅保留带写前闸门的 `login_with_pre_submit`（无回调版本仅限 `#[cfg(test)]`）。
-  - 在全部只读预检通过、即将发送 `:802/login` 之前，先复核旧服务冲突并将 `submission_pending = true` 落盘；写盘失败则**零发包中止**并进入安全暂停。
-  - 发送后再次持久化最终结果；若发送后落盘失败，进程内持续维持安全暂停阻断后续发包，且磁盘已保留写前待决证据，崩溃重启后强制先只读复检。
-- **`setup` 与 `unblock` 职责分离**：`veyrix setup` 绝不清除、覆盖或重置 `guard_state.json`。如当前处于安全暂停或状态文件损坏，`setup` 保存配置后仅打印提醒，需由人工核查后显式执行 `veyrix unblock`。
-- **保守状态迁移**：从过渡版 `AutoNetGuard` 迁移到 `Veyrix` 时，保守继承 `paused_reason`、`submission_pending`、`submission_attempts` 与 `disconnect_attempts`；旧状态损坏则按失败关闭写入安全暂停，绝不因品牌更名或新建目录而重置安全态。
-- **删除与路径安全**：`VEYRIX_DATA_DIR` 仅在 **debug 构建**生效；release 固定使用 `C:\ProgramData\Veyrix`。`uninstall --purge` 仅接受该固定目录，递归校验无重解析点（上限 10,000 项）且所有者为 `SYSTEM` 或 `Administrators`。
+- **凭据加密**：经 DPAPI `CRYPTPROTECT_LOCAL_MACHINE` 加密写入 `private\credentials.dpapi`；应用层明文凭据、编码后的登录查询和请求缓冲区使用 `zeroize` 清理。`Credentials` 的调试输出与门户认证摘要不包含账号或密码，关闭控制台回显失败时取消密码输入。
+- **私有存储**。建立目录时设置受保护的 DACL，读写前检查路径组件、对象类型、所有者和权限。安装目录、现有 EXE 及备份同样校验。Guard 持有数据目录句柄期间阻止普通的目录替换。
+- **认证写前记录**。DNS、TCP 和 TLS 完成后，先持久化在途标记和本次额度，再复核旧版冲突，随即发出请求。写前失败会阻止请求。进程在保存结果前退出时，重启根据在途标记进入安全暂停，管理员核验后可执行 `unblock`。
+- **认证状态事务**。`setup` 只保存配置和凭据。守护轮次和 `unblock` 共用文件锁，显式解除以新的代际生效，保留断线额度和冷却。已初始化的守卫状态缺失或损坏时，须恢复可信备份并核对，删除状态文件无法解除暂停。
+- **迁移**。两个写入端停写后迁移，未知分叉历史的额度保守累加。导入标记与安全状态原子保存，已经处理的旧快照在解除暂停后不会重新导入。应急回退流程见第 8.3 节。
+- **删除范围**。Release 固定使用 `C:\ProgramData\Veyrix`。`uninstall --purge` 需确认 SCM 服务已停止或确实不存在、持有守护排他权，并校验固定路径、所有者、ACL 和目录树。
 
 默认 ACL：
 
 | 对象 | 权限 |
 | --- | --- |
-| `C:\ProgramData\Veyrix\private`（及内部既有文件） | 仅 `SYSTEM` 与 `Administrators` 完全控制（不可继承） |
+| `C:\ProgramData\Veyrix\private`（及内部既有文件） | 仅 `SYSTEM` 与 `Administrators` 完全控制（目录 DACL 受保护，子文件权限受限） |
 | `C:\ProgramData\Veyrix\`、`logs\` | `SYSTEM`/`Administrators` 完全控制，`Users` 只读与执行 |
 | `C:\Program Files\Veyrix\` | `SYSTEM`/`Administrators` 完全控制，`Users` 只读与执行 |
 | `Global\Veyrix.Guardian.Mutex` / `Global\Veyrix.Install.Mutex` | 仅 `SYSTEM` 与 `Administrators` 完全控制（`D:P(A;;GA;;;SY)(A;;GA;;;BA)`） |
@@ -110,9 +108,11 @@
 
 | 级别 | 方式 | 说明 |
 | --- | --- | --- |
-| Tier 1 | 绑定网卡 UDP:53 | 每个网卡 DNS 450ms 超时（最多前两个）；全失败后进入 30s 退避 |
-| Tier 2 | 系统解析 | 严格剔除 Fake-IP（`198.18.0.0/15`）、环回、链路本地、广播与组播地址 |
-| Tier 3 | 绑定网卡跨厂商 HTTPS DoH | 依次尝试 `223.5.5.5`（AliDNS）与 `1.12.12.12`（DNSPod），均严格开启 SChannel IP-SAN 证书校验，绝不关闭 TLS 验证 |
+| Tier 1 | 绑定网卡 UDP:53 | 每个网卡 DNS 最多 450ms（最多前两个）。公网查询的 UDP 全部失败后退避 30 秒 |
+| Tier 2 | 系统解析 | 等待最多 450ms，最多四个系统解析同时在途。剔除 Fake-IP、环回、链路本地、广播与组播地址 |
+| Tier 3 | 绑定网卡跨厂商 HTTPS DoH | 总预算最多 1 秒，按剩余端点分配。AliDNS 使用固定 IP 的 `/resolve`。Cloudflare 使用固定 IP 和 `cloudflare-dns.com/dns-query`，TLS 核验服务名。详情见 [Cloudflare JSON 接口](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) |
+
+校园 `csust.edu.cn` 及其子域只使用目标 Wi-Fi 提供的 DNS，并且不受公网 UDP 退避影响。TCP、TLS 和 HTTP 读写按绝对截止时间重新计算剩余时间。
 
 ### 5.2 连通性分类与主动断线独立准入
 
@@ -121,34 +121,32 @@
 | 分类 | 触发条件 | 是否允许触发主动断线 |
 | --- | --- | :---: |
 | `Online` | 任一 HTTPS `robots.txt` 校验通过 | 否 |
-| `DnsFailure` | 全部探针 DNS 失败，且至少一个无域名公网 IP（`223.5.5.5` / `1.12.12.12`）有响应 | **绝不** |
+| `DnsFailure` | 全部探针 DNS 失败，且至少一个无域名公网 IP（`223.5.5.5` / `1.1.1.1`）有响应 | **绝不** |
 | `ConnectivityUnknown` | 全部探针 DNS 失败，且全部无域名公网 IP 也未响应（缺少链路假死独立证据） | **绝不** |
 | `MixedFailure` | 部分探针 DNS 失败、部分非 DNS 失败（混合异常，结论不充分） | **绝不** |
 | `HttpOrTlsFailure` | DNS 已解析成功，但失败来自 TLS 校验、HTTP 状态码、门户劫持或正文不匹配 | **绝不** |
-| `TransportUnreachable` | 全部探针越过 DNS 且均表现为超时或连接失败 | **需满足下方独立准入条件** |
+| `TransportUnreachable` | 全部探针实际尝试 TCP 连接且均确认连接超时或目的地不可达 | **需满足下方独立准入条件** |
 
 **主动断线独立准入条件**（必须同时满足才开始累计 30s + 3 轮假死窗口）：
 1. Wi-Fi 已就绪（`Ready`）且外网不在线；
 2. `connectivity == TransportUnreachable`（无任何 DNS / TLS / HTTP 状态异常）；
-3. 无域名双公网 IP 存活探针（`223.5.5.5` 与 `1.12.12.12`）**全部不可达**；
-4. 具备门户侧独立黑洞佐证：门户明确报告 `LoggedIn`（已认证但外网数据面全黑洞）**或**门户自身同样因传输层超时/连接失败不可达。
+3. 无域名双公网 IP 存活探针（`223.5.5.5` 与 `1.1.1.1`）**TCP 均确认不可达**；
+4. 具备门户侧独立黑洞佐证：门户明确报告 `LoggedIn`（已认证但外网数据面全黑洞）**或**门户自身同样有明确的 TCP 不可达结果。
 
 ### 5.3 常规自愈参数
 
 - 15s 快重试窗口，之后指数退避（10s 起，封顶 60s）。
-- 凭据提交结果未知：+2s、+6s 只读复检，60s 冷却后才允许受控重试，单次断网最多 3 次提交。
+- 已落盘的未知提交结果会在 +2s、+6s 只读复检，冷却 60s 后需要门户明确仍未登录才能重试。单次断网最多提交 3 次，包含门户暂时错误响应。
 - 明确凭据/VLAN/交互/协议错误：立即持久暂停，等待人工核查后 `veyrix unblock`。
-- 满足独立准入条件的持续假死：30s 且 3 轮后主动断线重连；上限 3 次，120s 冷却，持续在线 60s 后重置额度。
+- 主动断线默认关闭，重复运行 `setup` 保留已有开关。启用后须连续满足独立准入条件至少 30 秒、3 轮，额度先落盘，WLAN 调用前再校验目标与 IPv4 状态。断线最多 3 次，冷却 120 秒。持续在线 60 秒后重置断线额度和未暂停的提交额度。
 
 ---
 
 ## 6. 守护者互斥与竞争边界
 
-- **机器级双闸门**：`Global\Veyrix.Guardian.Mutex`（显式 `SY/BA` ACL，跨 Session 0 与用户会话，独立于数据目录）+ 数据目录 `guardian.lock` 独占锁，防止后台服务与前台 `veyrix run`（哪怕不同 debug 目录）并发。
-- **单写者 `reconnect` 协调**：后台服务或前台守护运行时，`veyrix reconnect` 不会直接操作 Wi-Fi，而是写入受限 `private\reconnect.req` 委托守护者在 2 秒内统一执行；无守护者运行时持独占租约直接执行。
-- **双旧服务全状态冲突检测**：同时监控旧版 C# `AutoNet` 与过渡版 Rust `AutoNetGuard`。任一旧服务处于 `Running`、SCM 过渡状态（`StartPending`/`StopPending`/`Paused` 等）、`AutoStart`/`BootStart`/`SystemStart` 或 SCM 查询失败，一律失败关闭拒绝操作。
-- **操作前即时复核**：除 10 秒周期巡检外，在 `wifi.connect`（连接/拉回）、`wifi.disconnect`、`portal::login_with_pre_submit`（含发包前写前回调）及 `cmd_reconnect` 全部主动网络变更前均执行即时 SCM 复核。
-- **已知 OS 级非原子竞争边界**：因旧版 `AutoNet` / `AutoNetGuard` 为独立进程且不共享 `Global\Veyrix.Guardian.Mutex`，若管理员在 Veyrix 刚通过操作前复核后的极短时间窗（微秒至毫秒级）内手动拉起旧服务，Windows 层面无法做到跨进程原子互斥。彻底消除竞争的方法是保持旧服务为 `Stopped + Manual/Disabled`。
+- 服务、前台和一次性重连共用机器级守护租约与数据目录锁。安装或卸载持有维护租约，新的 SCM 服务通过授权启动参数接续同一个守护租约。安装事务未提交时服务暂停恢复动作。
+- 同目录的守护进程就绪后注册重连接收会话。CLI 发送带会话和到期时间的请求，收到 WLAN 调用结果后才报告是否发起了连接。CLI 等待回执最多 15 秒，超时表示结果未确认。过期请求或已退出会话的请求会被丢弃。
+- 旧版冲突检查涵盖已知 `AutoNet`、`AutoNetGuard` 服务及已知可执行文件名。操作前再次检查。旧版程序不共享新版租约，切换须禁用旧服务并确认旧前台进程退出，包括重命名的旧程序。
 
 ---
 
@@ -158,8 +156,9 @@
 | --- | --- |
 | `private\config.toml` | 主 Wi-Fi、拉回策略、礼让名单、门户地址 |
 | `private\credentials.dpapi` | DPAPI 加密凭据 |
-| `private\guard_state.json` | 安全暂停、待决提交、提交次数、断线额度 |
-| `private\reconnect.req` | 管理员 `veyrix reconnect` 单写者委托请求（消费后即删） |
+| `private\guard_state.json` | 安全暂停、在途标记、提交和断线额度及冷却、解除和迁移记录 |
+| `private\reconnect.req`、`private\reconnect.reply` | 按守护会话和请求标识关联的委托与回执 |
+| `private\install-journal.json` | 安装快照和恢复阶段，提交或成功回滚后删除 |
 | `guardian.lock` | 守护者目录独占锁（存在不代表正在运行） |
 | `status.json` | 普通用户只读状态快照（不含凭据） |
 | `logs\veyrix-YYYY-MM-DD.log` | 按日滚动日志（保留 14 天；启动时 + 运行期每 6 小时清理） |
@@ -170,16 +169,16 @@
 
 ### 8.1 完整快照与回滚
 
-- 安装/升级获取全局安装锁 `Global\Veyrix.Install.Mutex`（防止并发 `install`）并拦截与前台 `veyrix run` 并发。
-- 停服前先完成目录/ACL 准备、备份 `veyrix.exe.bak`，并采集完整 SCM 配置快照（原二进制、存在性、启动类型、原始命令行路径、依赖、显示名、描述、失败重启策略与运行态）。
-- 任一步失败（含部分复制、配置修改、重启策略或启动超时）自动触发全量回滚：首次安装删除未完成服务与半截二进制；升级还原二进制、原启动类型与全部 SCM 配置及原运行态。若回滚自身某步失败，明确报告 **「部分回滚失败」** 及全部失败项。
+- 安装前验证配置，采集服务状态、启动类型、原始命令行、依赖、描述和失败动作。保护并同步旧二进制备份，停服前写入安装事务日志。
+- 安装使用同目录原子替换。后续安装先恢复未完成的事务，再开始新事务。恢复关键文件或服务配置失败时保留日志和备份，原服务不会在恢复失败后被重新启动。
+- `install --allow-coexist` 留下手动启动且已停止的服务。正常安装以 SCM 报告配置、守卫状态和接收会话均已加载为就绪条件。
 
 ### 8.2 从过渡版 `AutoNetGuard` 受控切换（需先完成离线预检与独立批准）
 
 ```powershell
-# 1. 停止旧服务并设为 Manual（保留回退通道）
+# 1. 停止并禁用旧服务，确认旧前台进程均已退出
 Stop-Service AutoNetGuard
-Set-Service AutoNetGuard -StartupType Manual
+Set-Service AutoNetGuard -StartupType Disabled
 
 # 2. 保守迁移停服后的最终安全状态并核验输出
 & ".\target\release\veyrix.exe" migrate-state
@@ -199,34 +198,34 @@ icacls "C:\ProgramData\Veyrix\private"
 
 ```powershell
 Stop-Service Veyrix
-Set-Service Veyrix -StartupType Manual
+Set-Service Veyrix -StartupType Disabled
+Set-Service AutoNetGuard -StartupType Disabled
 
-# 回退前务必核验 C:\ProgramData\Veyrix\private\guard_state.json：
-# 若 Veyrix 运行期间产生了新的认证暂停、pending 或断线额度，
-# 必须先人工同步到 C:\ProgramData\AutoNetGuard\private\guard_state.json，绝不丢失安全状态！
-Get-Content "C:\ProgramData\Veyrix\private\guard_state.json"
-
+# 两边停写后，备存原状态、回写并核验。
+& ".\target\release\veyrix.exe" migrate-state --to-legacy
+# 仅在迁移成功并核验暂停和额度后，按批准的回退步骤启动旧版。
 Set-Service AutoNetGuard -StartupType Automatic
 Start-Service AutoNetGuard
 ```
+
+反向迁移支持已知的旧版四字段状态格式。如果旧状态不存在、格式不同或回读失败，保留已取得的证据并维持两边停写。再次切换到 Veyrix 前重新停用旧版并完成正向迁移。
 
 ---
 
 ## 9. 构建与测试
 
-本机（无 MSVC Build Tools）使用 GNU 工具链与 WinLibs `windres`，Rust 工具链位于 `D:\environment\rust`。`build.rs` 自动从 `Cargo.toml` 派生 `VERSIONINFO` 版本并嵌入 `assets/brand/icon.ico`。
+工具链版本由 `rust-toolchain.toml` 固定。R0-D 离线复现使用 `x86_64-pc-windows-gnu`、WinLibs UCRT POSIX SEH r2 的 GCC 16.1.0 和 GNU ld/windres 2.46.0.20260210。将对应编译器和资源工具放在 PATH，提前缓存该工具链与 `Cargo.lock` 中的依赖。若使用本机已缓存的 stable 别名，先核对 `rustc -Vv` 为 `1.100.0 (0ef1bc386)` 和相同目标。
 
 ```powershell
-$env:RUSTUP_HOME = "D:\environment\rust\rustup"
-$env:CARGO_HOME  = "D:\environment\rust\cargo"
-$env:PATH        = "D:\environment\rust\cargo\bin;$env:PATH"
-
-cd D:\Dev\active\autonet
-cargo +stable-x86_64-pc-windows-gnu fmt --check
-cargo +stable-x86_64-pc-windows-gnu test
-cargo +stable-x86_64-pc-windows-gnu clippy --all-targets -- -D warnings
-cargo +stable-x86_64-pc-windows-gnu build --release
+cargo fmt --check
+cargo test --locked --offline
+cargo clippy --all-targets --locked --offline -- -D warnings
+cargo build --release --locked --offline --target-dir target/release-a
+cargo build --release --locked --offline --target-dir target/release-b
+Get-FileHash target/release-a/release/veyrix.exe,target/release-b/release/veyrix.exe
 ```
+
+核对两份原始 SHA-256。GNU 链接禁用 PE 时间戳注入，Windows 版本资源仍从 `Cargo.toml` 生成。最新离线证据和独立复审范围见 [R0-D 交接](docs/R0-D.md)。
 
 ---
 

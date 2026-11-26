@@ -11,7 +11,7 @@ pub const INTERNET_TARGETS: [(&str, &str); 2] = [
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 不含域名的双厂商 IP 存活探针：用于区分“纯 DNS 故障”“连通性未知”与“链路黑洞”。
-pub const NO_DNS_LIVENESS_URLS: [&str; 2] = ["https://223.5.5.5/", "https://1.12.12.12/"];
+pub const NO_DNS_LIVENESS_URLS: [&str; 2] = ["https://223.5.5.5/", "https://1.1.1.1/"];
 const PORTAL_REDIRECT_KEYWORDS: [&str; 4] = ["drcom", "portal", "webauth", "srun"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,11 +25,12 @@ pub enum ProbeStatus {
     /// 域名解析失败。DNS 故障与物理链路假死必须严格分离，策略层据此免除主动断线。
     DnsError,
     TransportError,
+    TcpUnreachable,
 }
 
 impl ProbeStatus {
     pub fn is_transport_unreachable(&self) -> bool {
-        matches!(self, Self::Timeout | Self::TransportError)
+        matches!(self, Self::TcpUnreachable)
     }
 }
 
@@ -135,18 +136,19 @@ pub fn check_internet(http: &dyn HttpTransport) -> InternetCheck {
 
     let (connectivity, ip_liveness_reachable) = if all_failed_by_dns {
         let reachable = link_reachable_without_dns(http);
-        if reachable {
-            (ConnectivityKind::DnsFailure, Some(true))
+        let kind = if reachable == Some(true) {
+            ConnectivityKind::DnsFailure
         } else {
-            // 严禁把“单点或全部无域名 IP 不可达 + DNS 全失败”反推为物理链路假死；
-            // 必须明确标为 ConnectivityUnknown，策略层据此绝不触发主动断线。
-            (ConnectivityKind::ConnectivityUnknown, Some(false))
-        }
+            ConnectivityKind::ConnectivityUnknown
+        };
+        (kind, reachable)
     } else if any_failed_by_dns {
         (ConnectivityKind::MixedFailure, None)
     } else if all_transport_unreachable {
-        let reachable = link_reachable_without_dns(http);
-        (ConnectivityKind::TransportUnreachable, Some(reachable))
+        (
+            ConnectivityKind::TransportUnreachable,
+            link_reachable_without_dns(http),
+        )
     } else {
         (ConnectivityKind::HttpOrTlsFailure, None)
     };
@@ -162,13 +164,19 @@ pub fn check_internet(http: &dyn HttpTransport) -> InternetCheck {
 }
 
 /// 对跨厂商 IP 字面量发起无域名 HTTPS 存活探测。任一端点有 HTTP/TLS 响应即说明 IP 数据面可达。
-fn link_reachable_without_dns(http: &dyn HttpTransport) -> bool {
-    NO_DNS_LIVENESS_URLS.iter().any(|url| {
-        matches!(
-            http.get(url, PROBE_TIMEOUT),
-            Ok(_) | Err(TransportError::Tls(_)) | Err(TransportError::InvalidResponse(_))
-        )
-    })
+fn link_reachable_without_dns(http: &dyn HttpTransport) -> Option<bool> {
+    let mut definite = true;
+    for url in NO_DNS_LIVENESS_URLS {
+        match http.get(url, PROBE_TIMEOUT) {
+            Ok(_)
+            | Err(
+                TransportError::Tls(_) | TransportError::InvalidResponse(_) | TransportError::Io(_),
+            ) => return Some(true),
+            Err(TransportError::TcpUnreachable(_)) => {}
+            Err(_) => definite = false,
+        }
+    }
+    definite.then_some(false)
 }
 
 pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResult {
@@ -226,6 +234,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
         Err(err) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let status = match &err {
+                TransportError::TcpUnreachable(_) => ProbeStatus::TcpUnreachable,
                 TransportError::Dns(_) => ProbeStatus::DnsError,
                 TransportError::Timeout(_) => ProbeStatus::Timeout,
                 TransportError::Tls(_) => ProbeStatus::TlsError,
@@ -264,7 +273,7 @@ mod tests {
     fn passes_when_either_target_matches_robots() {
         let http = FakeHttp(Box::new(|url| {
             if url.contains("baidu") {
-                Err(TransportError::Timeout("slow".into()))
+                Err(TransportError::TcpUnreachable("slow".into()))
             } else {
                 Ok(HttpResponse {
                     status: 200,
@@ -276,7 +285,7 @@ mod tests {
         let res = check_internet(&http);
         assert!(res.online);
         assert_eq!(res.connectivity, ConnectivityKind::Online);
-        assert_eq!(res.probes[0].status, ProbeStatus::Timeout);
+        assert_eq!(res.probes[0].status, ProbeStatus::TcpUnreachable);
         assert_eq!(res.probes[1].status, ProbeStatus::Passed);
     }
 
@@ -306,16 +315,16 @@ mod tests {
 
     #[test]
     fn dns_only_failures_succeed_with_secondary_ip_liveness() {
-        // 即使 223.5.5.5 不可达，只要 1.12.12.12 有响应，依然准确判定为纯 DNS 故障。
+        // 即使 223.5.5.5 不可达，只要 1.1.1.1 有响应，依然准确判定为纯 DNS 故障。
         let http = FakeHttp(Box::new(|url| {
-            if url.contains("1.12.12.12") {
+            if url.contains("1.1.1.1") {
                 Ok(HttpResponse {
                     status: 404,
                     headers: vec![],
                     body: vec![],
                 })
             } else if url.contains("223.5.5.5") {
-                Err(TransportError::Timeout("primary ip blocked".into()))
+                Err(TransportError::TcpUnreachable("primary ip blocked".into()))
             } else {
                 Err(TransportError::Dns("无可用 DNS 响应".into()))
             }
@@ -331,8 +340,8 @@ mod tests {
     #[test]
     fn all_dns_and_all_ip_liveness_unreachable_is_connectivity_unknown_not_link_failure() {
         let http = FakeHttp(Box::new(|url| {
-            if url.contains("223.5.5.5") || url.contains("1.12.12.12") {
-                Err(TransportError::Connect("blocked".into()))
+            if url.contains("223.5.5.5") || url.contains("1.1.1.1") {
+                Err(TransportError::TcpUnreachable("blocked".into()))
             } else {
                 Err(TransportError::Dns("三级 DNS 全失败".into()))
             }
@@ -383,6 +392,19 @@ mod tests {
     }
 
     #[test]
+    fn deadline_or_http_error_annotates_failed_probe_without_tcp_blackhole_evidence() {
+        for err in [
+            TransportError::Timeout("request deadline".into()),
+            TransportError::InvalidResponse("invalid HTTP".into()),
+        ] {
+            let fake = FakeHttp(Box::new(move |_| Err(err.clone())));
+            let result = check_internet(&fake);
+            assert_eq!(result.connectivity, ConnectivityKind::HttpOrTlsFailure);
+            assert_eq!(result.ip_liveness_reachable, None);
+        }
+    }
+
+    #[test]
     fn all_transport_unreachable_records_ip_liveness_corroboration() {
         let http = FakeHttp(Box::new(|url| {
             if url.contains("223.5.5.5") {
@@ -392,14 +414,16 @@ mod tests {
                     body: vec![],
                 })
             } else {
-                Err(TransportError::Timeout("timeout".into()))
+                Err(TransportError::TcpUnreachable("timeout".into()))
             }
         }));
         let res = check_internet(&http);
         assert_eq!(res.connectivity, ConnectivityKind::TransportUnreachable);
         assert_eq!(res.ip_liveness_reachable, Some(true));
 
-        let blackhole = FakeHttp(Box::new(|_| Err(TransportError::Timeout("timeout".into()))));
+        let blackhole = FakeHttp(Box::new(|_| {
+            Err(TransportError::TcpUnreachable("timeout".into()))
+        }));
         let res2 = check_internet(&blackhole);
         assert_eq!(res2.connectivity, ConnectivityKind::TransportUnreachable);
         assert_eq!(res2.ip_liveness_reachable, Some(false));

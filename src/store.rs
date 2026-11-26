@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
@@ -23,14 +24,16 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
     EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use zeroize::Zeroize;
 
-use crate::policy::{PersistedGuardState, PolicySettings};
+use crate::policy::{LegacyGuardState, LegacyHandoff, PersistedGuardState, PolicySettings};
 use crate::portal::{Credentials, PORTAL_ORIGIN, is_supported_portal_origin};
 use crate::probe::ConnectivityKind;
 use crate::wifi::parse_guid;
@@ -38,6 +41,15 @@ use crate::wifi::parse_guid;
 pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Veyrix";
 /// 过渡版 AutoNetGuard 数据目录（用于安全状态保守迁移，绝不写入或删除旧目录）。
 pub const LEGACY_AUTONETGUARD_DATA_DIR: &str = r"C:\ProgramData\AutoNetGuard";
+pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReconnectRequest {
+    pub id: String,
+    pub session: String,
+    pub expires_ms: i64,
+}
+
 pub const LOG_RETENTION_DAYS: i64 = 14;
 /// 运行中定期清理过期日志的间隔（启动时也会清理一次）。
 pub const LOG_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -46,8 +58,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// 值恒为 0，这里直接内联以少开一个 feature。
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
-/// Users 在只读目录中不允许持有的写/删除/改权限位。
-const USERS_WRITE_MASK: u32 = 0x000D_0156;
+/// FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+const USERS_READ_EXECUTE: u32 = 0x0012_00A9;
 const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const PUBLIC_READ_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
@@ -61,7 +73,7 @@ pub struct Config {
     pub reclaim_other_profiles: bool,
     #[serde(default)]
     pub ignore_profiles: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_active_disconnect: bool,
     #[serde(default = "default_true")]
     pub keep_awake_on_ac: bool,
@@ -181,6 +193,10 @@ impl Store {
         paths_equal_ignore_case(&self.root, Path::new(DEFAULT_DATA_DIR))
     }
 
+    pub fn guardian_lock_path(&self) -> PathBuf {
+        self.root.join("guardian.lock")
+    }
+
     pub fn private_dir(&self) -> PathBuf {
         self.root.join("private")
     }
@@ -201,6 +217,10 @@ impl Store {
         self.private_dir().join("guard_state.json")
     }
 
+    pub fn install_journal_path(&self) -> PathBuf {
+        self.private_dir().join("install-journal.json")
+    }
+
     pub fn reconnect_request_path(&self) -> PathBuf {
         self.private_dir().join("reconnect.req")
     }
@@ -211,56 +231,128 @@ impl Store {
 
     /// 创建数据目录（不做权限收紧）。仅供已在安全目录内追加文件的路径使用。
     pub fn ensure_dirs(&self) -> Result<()> {
-        fs::create_dir_all(&self.root)?;
-        fs::create_dir_all(self.private_dir())?;
-        fs::create_dir_all(self.logs_dir())?;
-        Ok(())
-    }
-
-    /// 创建目录、拒绝重解析点、收紧 ACL 并回读验证。
-    /// 任何写入 `private/`（尤其是凭据）之前必须先通过此检查；任一步失败都拒绝继续。
-    pub fn prepare_private_storage(&self) -> Result<()> {
-        self.ensure_dirs()?;
         self.assert_no_reparse_points()?;
-        // 收紧目录 ACL 后，普通用户会话将无法再枚举目录，因此先列出现有文件。
-        let existing_files = list_private_files(&self.private_dir())?;
-        set_directory_acl(&self.root, true)?;
-        set_directory_acl(&self.logs_dir(), true)?;
-        set_directory_acl(&self.private_dir(), false)?;
-        verify_directory_acl(&self.root, true)?;
-        verify_directory_acl(&self.logs_dir(), true)?;
-        verify_directory_acl(&self.private_dir(), false)?;
-        // 目录 ACL 不会自动重写已有子文件（升级场景下旧凭据文件可能仍可被普通用户读取），
-        // 因此逐个文件重新收紧并验证。
-        for path in existing_files {
-            apply_sddl(&path, PRIVATE_DIR_SDDL)?;
-            verify_directory_acl(&path, false)?;
+        if cfg!(test) && !self.is_default_production_location() {
+            fs::create_dir_all(&self.root)?;
+            fs::create_dir_all(self.private_dir())?;
+            fs::create_dir_all(self.logs_dir())?;
+        } else {
+            ensure_secure_directory(&self.root, true)?;
+            let _root = pin_directory(&self.root)?;
+            verify_directory_acl(&self.root, true)?;
+            ensure_secure_directory(&self.private_dir(), false)?;
+            verify_directory_acl(&self.private_dir(), false)?;
+            ensure_secure_directory(&self.logs_dir(), true)?;
+            verify_directory_acl(&self.logs_dir(), true)?;
         }
         Ok(())
     }
 
-    /// 数据目录及已知子项都不能是符号链接/重解析点，避免 ACL 或删除操作被重定向。
+    pub fn prepare_private_storage(&self) -> Result<()> {
+        self.ensure_dirs()?;
+        let _pins = self.pin_storage()?;
+        let mut existing_files = Vec::new();
+        for (dir, public_read) in [
+            (self.root.clone(), true),
+            (self.logs_dir(), true),
+            (self.private_dir(), false),
+        ] {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path == self.private_dir() || path == self.logs_dir() {
+                    continue;
+                }
+                verify_regular_object(&path)?;
+                if !cfg!(test) {
+                    verify_object_acl(&path, public_read, false)?;
+                }
+                existing_files.push((path, public_read));
+            }
+        }
+        for (path, public_read) in [
+            (self.root.clone(), true),
+            (self.logs_dir(), true),
+            (self.private_dir(), false),
+        ] {
+            set_directory_acl(&path, public_read)?;
+            verify_directory_acl(&path, public_read)?;
+        }
+        for (path, public_read) in existing_files {
+            if path.file_name().is_some_and(|name| {
+                matches!(
+                    name.to_str(),
+                    Some(
+                        "guardian.lock"
+                            | "guard_state.lock"
+                            | "reconnect.lock"
+                            | "reconnect.consumer"
+                    )
+                )
+            }) {
+                verify_object_acl(&path, public_read, false)?;
+            } else {
+                set_directory_acl(&path, public_read)?;
+                verify_directory_acl(&path, public_read)?;
+            }
+        }
+        Ok(())
+    }
+
     fn assert_no_reparse_points(&self) -> Result<()> {
         for path in [
             self.root.clone(),
             self.private_dir(),
             self.logs_dir(),
             self.status_path(),
-            self.config_path(),
-            self.cred_path(),
-            self.guard_state_path(),
-            self.reconnect_request_path(),
         ] {
-            if path_reparse_state(&path)? {
-                bail!("安全拒绝：路径是符号链接/重解析点：{}", path.display());
+            validate_path_components(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn pin_storage(&self) -> Result<Vec<File>> {
+        let mut pins = Vec::new();
+        if let Some(parent) = self.root.parent()
+            && (self.is_default_production_location() || parent.is_dir())
+        {
+            pins.push(pin_directory(parent)?);
+        }
+        for path in [self.root.clone(), self.private_dir(), self.logs_dir()] {
+            let pin = pin_directory(&path)?;
+            if !(cfg!(test) && !self.is_default_production_location()) {
+                require_privileged_owner(&path)?;
             }
+            pins.push(pin);
+        }
+        Ok(pins)
+    }
+
+    pub fn verify_runtime_storage(&self) -> Result<()> {
+        self.assert_no_reparse_points()?;
+        if cfg!(test) && !self.is_default_production_location() {
+            return Ok(());
+        }
+        for path in [self.root.clone(), self.private_dir(), self.logs_dir()] {
+            require_privileged_owner(&path)?;
+        }
+        verify_directory_acl(&self.root, true)?;
+        verify_directory_acl(&self.private_dir(), false)?;
+        verify_directory_acl(&self.logs_dir(), true)
+    }
+
+    fn verify_file(&self, path: &Path, public_read: bool) -> Result<()> {
+        require_regular_path(path)?;
+        if path.try_exists()? && !(cfg!(test) && !self.is_default_production_location()) {
+            verify_regular_object(path)?;
+            verify_object_acl(path, public_read, false)?;
         }
         Ok(())
     }
 
     pub fn load_config(&self) -> Result<Option<Config>> {
         let path = self.config_path();
-        if !path.exists() {
+        self.verify_file(&path, false)?;
+        if !path.try_exists()? {
             return Ok(None);
         }
         let text = fs::read_to_string(&path)
@@ -275,6 +367,7 @@ impl Store {
         cfg.validate()?;
         self.ensure_dirs()?;
         let text = toml::to_string_pretty(cfg)?;
+        self.verify_file(&self.config_path(), false)?;
         atomic_write(&self.config_path(), text.as_bytes())
     }
 
@@ -293,7 +386,8 @@ impl Store {
 
     pub fn load_credentials(&self) -> Result<Option<Credentials>> {
         let path = self.cred_path();
-        if !path.exists() {
+        self.verify_file(&path, false)?;
+        if !path.try_exists()? {
             return Ok(None);
         }
         let encrypted =
@@ -306,15 +400,73 @@ impl Store {
     }
 
     pub fn load_guard_state(&self) -> Result<PersistedGuardState> {
+        self.read_guard_state()?.map_or_else(
+            || {
+                if self.guard_initialized_path().try_exists()? {
+                    bail!("已初始化的守卫状态文件缺失，请恢复可信备份");
+                }
+                Ok(PersistedGuardState::default())
+            },
+            Ok,
+        )
+    }
+
+    pub fn read_guard_state(&self) -> Result<Option<PersistedGuardState>> {
         let path = self.guard_state_path();
-        if !path.exists() {
-            return Ok(PersistedGuardState::default());
+        self.verify_file(&path, false)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("读取守卫状态失败：{}", path.display()));
+            }
+        };
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("解析守卫状态失败：{}", path.display()))
+            .map(Some)
+    }
+
+    fn guard_initialized_path(&self) -> PathBuf {
+        self.private_dir().join("guard_state.initialized")
+    }
+
+    pub fn lock_guard_state(&self) -> Result<File> {
+        self.verify_runtime_storage()?;
+        let path = self.private_dir().join("guard_state.lock");
+        self.verify_file(&path, false)?;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path)
+            .context("守卫状态事务正在进行或无法取得文件锁，请稍后重试")
+    }
+
+    pub fn wait_for_guard_state_lock(&self) -> Result<File> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let result = self.lock_guard_state();
+            if !matches!(&result, Err(err) if err.downcast_ref::<io::Error>()
+                .is_some_and(|err| err.raw_os_error() == Some(32)))
+                || std::time::Instant::now() >= deadline
+            {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("读取守卫状态失败：{}", path.display()))?;
-        let parsed = serde_json::from_str(&text)
-            .with_context(|| format!("解析守卫状态失败：{}", path.display()))?;
-        Ok(parsed)
+    }
+
+    pub fn initialize_guard_state(&self) -> Result<PersistedGuardState> {
+        let mut state = self.load_guard_state()?;
+        if !self.guard_initialized_path().try_exists()? {
+            // Previous versions persisted portal-supplied text in this field.
+            if state.paused_reason.is_some() {
+                state.paused_reason = Some("原有认证暂停，请人工核验后解除".into());
+            }
+            self.save_guard_state(&state)?;
+        }
+        Ok(state)
     }
 
     /// 读取守卫状态；文件存在但损坏时**失败关闭**（返回持久暂停），绝不静默回退到默认态。
@@ -329,8 +481,12 @@ impl Store {
     }
 
     pub fn save_guard_state(&self, state: &PersistedGuardState) -> Result<()> {
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(state)?;
+        self.verify_file(&self.guard_initialized_path(), false)?;
+        self.verify_file(&self.guard_state_path(), false)?;
+        if !self.guard_initialized_path().try_exists()? {
+            atomic_write(&self.guard_initialized_path(), b"1\n")?;
+        }
         atomic_write(&self.guard_state_path(), &bytes)
     }
 
@@ -359,24 +515,35 @@ impl Store {
                 );
             }
         }
-        if !legacy_state_path.exists() {
+        let current = self.load_guard_state()?;
+        if current.legacy_imported {
+            return Ok(GuardMigrationOutcome::AlreadyUpToDate);
+        }
+        if !legacy_state_path.try_exists()? {
             return Ok(GuardMigrationOutcome::NotNeeded);
         }
 
-        let current = if self.guard_state_path().exists() {
-            self.load_guard_state_or_block()
-        } else {
-            PersistedGuardState::default()
-        };
-
-        let legacy_store = Store::at(legacy_root);
-        match legacy_store.load_guard_state() {
-            Ok(legacy) => {
-                let merged = current.merge_conservative(&legacy);
-                if self.guard_state_path().exists() && merged == current {
-                    return Ok(GuardMigrationOutcome::AlreadyUpToDate);
+        if !cfg!(test) {
+            verify_regular_object(&legacy_state_path)?;
+        }
+        let source = fs::read(&legacy_state_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<PersistedGuardState>(&bytes)?));
+        match source {
+            Ok(mut legacy) => {
+                if legacy.paused_reason.is_some() {
+                    legacy.paused_reason = Some("旧版守护记录了认证暂停，请人工核验".into());
                 }
+                let mut merged = current.merge_conservative(&legacy);
+                if !self.guard_initialized_path().try_exists()? && current.paused_reason.is_some() {
+                    merged.paused_reason = Some("原有认证暂停，请人工核验后解除".into());
+                }
+                merged.legacy_imported = true;
+                merged.legacy_handoff = None;
                 self.save_guard_state(&merged)?;
+                if self.load_guard_state()? != merged {
+                    bail!("迁移后守卫状态回读不一致");
+                }
                 Ok(GuardMigrationOutcome::Migrated(merged))
             }
             Err(err) => {
@@ -384,52 +551,182 @@ impl Store {
                     "旧版 AutoNetGuard 守卫状态文件损坏或无法读取（{}），已保守继承安全暂停：{err}",
                     legacy_state_path.display()
                 );
-                let blocked =
-                    current.merge_conservative(&PersistedGuardState::blocked(reason.clone()));
+                let mut blocked = current.merge_conservative(&PersistedGuardState::blocked(
+                    "旧版守卫状态损坏或不可读取，需人工核对",
+                ));
+                blocked.legacy_imported = true;
+                blocked.legacy_handoff = None;
                 self.save_guard_state(&blocked)?;
                 Ok(GuardMigrationOutcome::BlockedFromCorruptLegacy(reason))
             }
         }
     }
 
-    /// 写入受限的重连委托请求（供管理员 `veyrix reconnect` 通知正在运行的守护者统一执行）。
-    pub fn write_reconnect_request(&self) -> Result<()> {
-        let req_path = self.reconnect_request_path();
-        if path_is_reparse_point(&req_path)? {
-            bail!(
-                "安全拒绝：重连请求路径是符号链接/重解析点：{}",
-                req_path.display()
-            );
+    pub fn transfer_guard_state_to_legacy(&self, legacy_root: &Path) -> Result<()> {
+        let legacy_path = legacy_root.join("private").join("guard_state.json");
+        let _pins = pin_legacy_storage(legacy_root, &legacy_path)?;
+        let mut current = self.read_guard_state()?.context("Veyrix 守卫状态不存在")?;
+        if current
+            .legacy_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.completed)
+        {
+            return Ok(());
         }
-        self.ensure_dirs()?;
-        let payload = format!("requested_at={}\n", Utc::now().to_rfc3339());
-        atomic_write(&req_path, payload.as_bytes())
+        let read_legacy = || -> Result<LegacyGuardState> {
+            serde_json::from_slice(&fs::read(&legacy_path)?)
+                .context("旧版守卫状态不符合已知的四字段格式")
+        };
+        let previous = read_legacy()?;
+        if current.legacy_handoff.is_none() {
+            // Unknown lineage can contain independent actions on both sides.
+            let after = LegacyGuardState {
+                paused_reason: Some("从 Veyrix 回退，核验认证状态后再手动解除暂停".into()),
+                disconnect_attempts: previous
+                    .disconnect_attempts
+                    .saturating_add(current.disconnect_attempts),
+                submission_pending: previous.submission_pending
+                    || current.submission_pending
+                    || current.submission_in_flight,
+                submission_attempts: previous
+                    .submission_attempts
+                    .saturating_add(current.submission_attempts),
+            };
+            current.legacy_imported = false;
+            current.legacy_handoff = Some(LegacyHandoff {
+                before: previous.clone(),
+                after,
+                completed: false,
+            });
+            self.save_guard_state(&current)?;
+        }
+        let handoff = current
+            .legacy_handoff
+            .as_mut()
+            .context("缺少反向迁移记录")?;
+        if previous != handoff.after {
+            if previous != handoff.before {
+                bail!("旧版状态自上次读取后已变化，保留迁移记录等待核验");
+            }
+            atomic_write(&legacy_path, &serde_json::to_vec_pretty(&handoff.after)?)?;
+        }
+        let _readback_pins = pin_legacy_storage(legacy_root, &legacy_path)?;
+        if read_legacy()? != handoff.after {
+            bail!("旧版状态回读与迁移快照不一致");
+        }
+        handoff.completed = true;
+        self.save_guard_state(&current)?;
+        Ok(())
     }
 
-    /// 守护者消费一次待处理重连委托；返回 true 表示存在并已消费。
-    pub fn take_reconnect_request(&self) -> Result<bool> {
+    pub fn register_reconnect_consumer(&self) -> Result<(String, File)> {
+        let path = self.private_dir().join("reconnect.consumer");
+        self.verify_file(&path, false)?;
+        let session = format!(
+            "{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        atomic_write(&path, session.as_bytes())?;
+        let lease = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)?;
+        Ok((session, lease))
+    }
+
+    pub fn lock_reconnect_request(&self) -> Result<File> {
+        let path = self.private_dir().join("reconnect.lock");
+        self.verify_file(&path, false)?;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path)
+            .context("已有重连命令正在等待回执")
+    }
+
+    pub fn write_reconnect_request(&self) -> Result<ReconnectRequest> {
+        let consumer_path = self.private_dir().join("reconnect.consumer");
+        self.verify_file(&consumer_path, false)?;
+        match OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&consumer_path)
+        {
+            Ok(_) => bail!("当前数据目录没有运行中的重连接收者"),
+            Err(err) if err.raw_os_error() == Some(32) => {}
+            Err(err) => return Err(err).context("无法确认当前数据目录有运行中的重连接收者"),
+        }
+        use std::io::Read;
+        let mut session = String::new();
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&consumer_path)?
+            .read_to_string(&mut session)?;
+        let now = Utc::now();
+        let req = ReconnectRequest {
+            id: format!(
+                "{}-{}",
+                std::process::id(),
+                now.timestamp_nanos_opt().unwrap_or_default()
+            ),
+            session,
+            expires_ms: now.timestamp_millis() + RECONNECT_TIMEOUT.as_millis() as i64,
+        };
+        self.verify_file(&self.reconnect_request_path(), false)?;
+        atomic_write(&self.reconnect_request_path(), &serde_json::to_vec(&req)?)?;
+        Ok(req)
+    }
+
+    pub fn take_reconnect_request(&self, session: &str) -> Result<Option<ReconnectRequest>> {
         let req_path = self.reconnect_request_path();
-        if !req_path.exists() {
-            return Ok(false);
-        }
-        if path_is_reparse_point(&req_path)? {
-            bail!(
-                "安全拒绝：重连请求路径是符号链接/重解析点：{}",
-                req_path.display()
-            );
-        }
-        match fs::remove_file(&req_path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => {
-                Err(err).with_context(|| format!("消费重连请求失败：{}", req_path.display()))
+        self.verify_file(&req_path, false)?;
+        let bytes = match fs::read(&req_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let parsed = serde_json::from_slice::<ReconnectRequest>(&bytes);
+        // The pre-R0-D format cannot be attributed to any guardian session.
+        fs::remove_file(&req_path)?;
+        let req = parsed?;
+        Ok(
+            (req.session == session && Utc::now().timestamp_millis() < req.expires_ms)
+                .then_some(req),
+        )
+    }
+
+    pub fn reply_to_reconnect(
+        &self,
+        req: &ReconnectRequest,
+        ok: bool,
+        message: &str,
+    ) -> Result<()> {
+        let path = self.private_dir().join("reconnect.reply");
+        self.verify_file(&path, false)?;
+        atomic_write(&path, &serde_json::to_vec(&(&req.id, ok, message))?)
+    }
+
+    pub fn read_reconnect_reply(&self, req: &ReconnectRequest) -> Result<Option<(bool, String)>> {
+        let path = self.private_dir().join("reconnect.reply");
+        self.verify_file(&path, false)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let (id, ok, message): (String, bool, String) = serde_json::from_slice(&bytes)?;
+                Ok((req.id == id).then_some((ok, message)))
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
         }
     }
 
     pub fn save_status(&self, snapshot: &StatusSnapshot) -> Result<()> {
         self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(snapshot)?;
+        self.verify_file(&self.status_path(), true)?;
         atomic_write(&self.status_path(), &bytes)
     }
 
@@ -443,11 +740,15 @@ impl Store {
     }
 
     pub fn append_log(&self, level: &str, message: &str) {
-        let _ = fs::create_dir_all(self.logs_dir());
+        if self.verify_runtime_storage().is_err() {
+            return;
+        }
         let now = Local::now();
         let file_name = format!("veyrix-{}.log", now.format("%Y-%m-%d"));
         let path = self.logs_dir().join(file_name);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        if self.verify_file(&path, true).is_ok()
+            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+        {
             let line = format!(
                 "[{}] [{level}] {message}\n",
                 now.format("%Y-%m-%d %H:%M:%S")
@@ -513,6 +814,19 @@ impl Store {
     /// 删除整个数据目录（`uninstall --purge`）。必须先通过固定目标/所有权/重解析点校验。
     pub fn purge(&self) -> Result<()> {
         validate_purge_target(&self.root)?;
+        self.verify_runtime_storage()?;
+        for (dir, public_read) in [
+            (self.root.clone(), true),
+            (self.private_dir(), false),
+            (self.logs_dir(), true),
+        ] {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path != self.private_dir() && path != self.logs_dir() {
+                    self.verify_file(&path, public_read)?;
+                }
+            }
+        }
         fs::remove_dir_all(&self.root)
             .with_context(|| format!("清理数据目录失败：{}", self.root.display()))
     }
@@ -520,6 +834,7 @@ impl Store {
 
 /// 原子写文件（带重试，容忍 Windows Defender / 索引器的短暂文件锁竞争）。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    require_regular_path(path)?;
     let delays = [50u64, 100, 200];
     let pid = std::process::id();
     for attempt in 0..=delays.len() {
@@ -708,6 +1023,10 @@ fn apply_sddl(path: &Path, sddl: &str) -> Result<()> {
 /// 回读并验证目录 DACL：必须是受保护（不可继承）的 DACL，且只包含预期的受托人。
 /// 这是 `prepare_private_storage` 的最后一道闸门，防止“以为设了 ACL 其实没生效”。
 pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
+    verify_object_acl(path, public_read, true)
+}
+
+pub fn verify_object_acl(path: &Path, public_read: bool, require_protected: bool) -> Result<()> {
     let mut path_w = to_wide_nul(path.as_os_str());
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -735,7 +1054,7 @@ pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
         if control & SE_DACL_PRESENT == 0 {
             bail!("安全拒绝：{} 没有 DACL", path.display());
         }
-        if control & SE_DACL_PROTECTED == 0 {
+        if require_protected && control & SE_DACL_PROTECTED == 0 {
             bail!(
                 "安全拒绝：{} 的 DACL 仍可继承，权限未被真正收紧",
                 path.display()
@@ -748,6 +1067,7 @@ pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
         if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl_ptr, &mut defaulted) }
             == 0
             || present == 0
+            || dacl_ptr.is_null()
         {
             bail!("安全拒绝：{} 没有可用的 DACL", path.display());
         }
@@ -788,6 +1108,9 @@ pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
                     ace.Header.AceType
                 );
             }
+            if ace.Header.AceFlags & 0x08 != 0 {
+                bail!("安全拒绝：{} 的 ACL 含仅继承 ACE", path.display());
+            }
             let sid: PSID = (&ace.SidStart as *const u32).cast_mut().cast();
             if unsafe { EqualSid(sid, system_sid.0) } != 0 {
                 has_system = true;
@@ -796,7 +1119,7 @@ pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
                 has_admins = true;
                 require_full_access(ace.Mask, path)?;
             } else if public_read && unsafe { EqualSid(sid, users_sid.0) } != 0 {
-                if ace.Mask & USERS_WRITE_MASK != 0 {
+                if ace.Mask & !USERS_READ_EXECUTE != 0 {
                     bail!(
                         "安全拒绝：{} 对 Users 授予了写/删除权限（mask=0x{:08X}）",
                         path.display(),
@@ -852,7 +1175,8 @@ pub fn validate_purge_target(root: &Path) -> Result<()> {
             root.display()
         );
     }
-    if !root.exists() {
+    validate_path_components(root)?;
+    if !root.try_exists()? {
         return Ok(());
     }
     assert_tree_without_reparse_points(root)?;
@@ -902,6 +1226,123 @@ fn directory_owner_is_privileged(path: &Path) -> Result<bool> {
 }
 
 /// 路径是否为重解析点；路径不存在返回 false，读取失败则报错（失败关闭）。
+fn pin_legacy_storage(root: &Path, state: &Path) -> Result<Vec<File>> {
+    let private = state.parent().context("旧版状态路径缺少父目录")?;
+    let pins = vec![pin_directory(root)?, pin_directory(private)?];
+    if !cfg!(test) {
+        require_privileged_owner(root)?;
+        require_privileged_owner(private)?;
+        verify_directory_acl(private, false)?;
+    }
+    verify_regular_object(state)?;
+    if !cfg!(test) {
+        verify_object_acl(state, false, false)?;
+    }
+    Ok(pins)
+}
+
+pub fn require_privileged_owner(path: &Path) -> Result<()> {
+    if !directory_owner_is_privileged(path)? {
+        bail!(
+            "安全拒绝：{} 的所有者须为 SYSTEM 或 Administrators",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn pin_directory(path: &Path) -> Result<File> {
+    validate_path_components(path)?;
+    let dir = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("安全拒绝：需要普通目录 {}", path.display());
+    }
+    Ok(dir)
+}
+
+pub fn verify_regular_object(path: &Path) -> Result<()> {
+    require_regular_path(path)?;
+    if !(cfg!(test)) {
+        require_privileged_owner(path)?;
+    }
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error()).context("校验文件句柄失败");
+    }
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("安全拒绝：需要普通单链接文件 {}", path.display());
+    }
+    Ok(())
+}
+
+pub fn ensure_secure_directory(path: &Path, public_read: bool) -> Result<()> {
+    validate_path_components(path)?;
+    if !path.try_exists()? {
+        let sddl = if public_read {
+            PUBLIC_READ_DIR_SDDL
+        } else {
+            PRIVATE_DIR_SDDL
+        };
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let sddl = to_wide_nul(std::ffi::OsStr::new(sddl));
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("构造目录安全描述符失败");
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide = to_wide_nul(path.as_os_str());
+        let result = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) };
+        let error = io::Error::last_os_error();
+        unsafe { LocalFree(sd) };
+        if result == 0 && error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error).with_context(|| format!("创建受保护目录失败：{}", path.display()));
+        }
+    }
+    let _pin = pin_directory(path)?;
+    require_privileged_owner(path)
+}
+
+pub fn validate_path_components(path: &Path) -> Result<()> {
+    for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !component.as_os_str().is_empty() && path_is_reparse_point(component)? {
+            bail!("安全拒绝：重解析路径 {}", component.display());
+        }
+    }
+    Ok(())
+}
+
+fn require_regular_path(path: &Path) -> Result<()> {
+    validate_path_components(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            bail!("安全拒绝：需要普通单链接文件 {}", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn path_is_reparse_point(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0),
@@ -957,41 +1398,14 @@ fn require_full_access(mask: u32, path: &Path) -> Result<()> {
 }
 
 fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
-    let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
-        return a
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy());
-    };
-    ca.as_os_str()
+    a.as_os_str()
         .to_string_lossy()
-        .eq_ignore_ascii_case(&cb.as_os_str().to_string_lossy())
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
 #[cfg(test)]
 fn grant_users_full_control_for_cleanup(path: &Path) -> Result<()> {
     apply_sddl(path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)")
-}
-
-fn list_private_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(files),
-        Err(err) => {
-            return Err(err).with_context(|| format!("读取私有目录失败：{}", dir.display()));
-        }
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path_reparse_state(&path)? {
-            bail!("安全拒绝：私有目录包含重解析点：{}", path.display());
-        }
-        if entry.file_type().is_ok_and(|t| t.is_file()) {
-            files.push(path);
-        }
-    }
-    Ok(files)
 }
 
 fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -1155,16 +1569,28 @@ mod tests {
             disconnect_attempts: 2,
             submission_pending: true,
             submission_attempts: 2,
+            ..PersistedGuardState::default()
         };
         legacy.save_guard_state(&legacy_state).unwrap();
 
         let out = target.migrate_legacy_guard_state_from(&legacy_dir).unwrap();
-        assert_eq!(out, GuardMigrationOutcome::Migrated(legacy_state.clone()));
-        assert_eq!(target.load_guard_state().unwrap(), legacy_state);
+        let imported = PersistedGuardState {
+            legacy_imported: true,
+            paused_reason: Some("旧版守护记录了认证暂停，请人工核验".into()),
+            ..legacy_state
+        };
+        assert_eq!(out, GuardMigrationOutcome::Migrated(imported.clone()));
+        assert_eq!(target.load_guard_state().unwrap(), imported);
 
-        // 再次迁移幂等，不重复覆盖也不清空。
+        let cleared = PersistedGuardState {
+            legacy_imported: true,
+            unblock_generation: 1,
+            ..PersistedGuardState::default()
+        };
+        target.save_guard_state(&cleared).unwrap();
         let second = target.migrate_legacy_guard_state_from(&legacy_dir).unwrap();
         assert_eq!(second, GuardMigrationOutcome::AlreadyUpToDate);
+        assert_eq!(target.load_guard_state().unwrap(), cleared);
 
         let _ = fs::remove_dir_all(&legacy_dir);
         let _ = fs::remove_dir_all(&target_dir);
@@ -1194,16 +1620,115 @@ mod tests {
     }
 
     #[test]
+    fn reverse_state_handoff_reads_back_and_retry_preserves_same_budget() {
+        let source = Store::at(isolated_dir("handoff-current"));
+        let legacy = Store::at(isolated_dir("handoff-legacy"));
+        source.ensure_dirs().unwrap();
+        legacy.ensure_dirs().unwrap();
+        source
+            .save_guard_state(&PersistedGuardState {
+                legacy_imported: true,
+                submission_pending: true,
+                submission_attempts: 2,
+                disconnect_attempts: 1,
+                ..PersistedGuardState::default()
+            })
+            .unwrap();
+        let original = LegacyGuardState {
+            paused_reason: None,
+            disconnect_attempts: 1,
+            submission_pending: false,
+            submission_attempts: 1,
+        };
+        atomic_write(
+            &legacy.guard_state_path(),
+            &serde_json::to_vec(&original).unwrap(),
+        )
+        .unwrap();
+        source
+            .transfer_guard_state_to_legacy(legacy.root())
+            .unwrap();
+        let result: LegacyGuardState =
+            serde_json::from_slice(&fs::read(legacy.guard_state_path()).unwrap()).unwrap();
+        assert_eq!(result.submission_attempts, 3);
+        assert_eq!(result.disconnect_attempts, 2);
+        assert!(result.submission_pending && result.paused_reason.is_some());
+        let mut interrupted = source.load_guard_state().unwrap();
+        interrupted.legacy_handoff.as_mut().unwrap().completed = false;
+        source.save_guard_state(&interrupted).unwrap();
+        source
+            .transfer_guard_state_to_legacy(legacy.root())
+            .unwrap();
+        let persisted = source.load_guard_state().unwrap();
+        assert_eq!(persisted.legacy_handoff.unwrap().before, original);
+        assert!(matches!(
+            source
+                .migrate_legacy_guard_state_from(legacy.root())
+                .unwrap(),
+            GuardMigrationOutcome::Migrated(_)
+        ));
+        assert!(source.load_guard_state().unwrap().legacy_handoff.is_none());
+        let _ = fs::remove_dir_all(source.root());
+        let _ = fs::remove_dir_all(legacy.root());
+    }
+
+    #[test]
+    fn state_lock_excludes_admin_and_initialized_state_cannot_disappear_silently() {
+        let store = Store::at(isolated_dir("guard-lock"));
+        store.ensure_dirs().unwrap();
+        let held = store.lock_guard_state().unwrap();
+        store.initialize_guard_state().unwrap();
+        assert!(store.lock_guard_state().is_err());
+        drop(held);
+        let _held = store.lock_guard_state().unwrap();
+        fs::remove_file(store.guard_state_path()).unwrap();
+        assert!(store.load_guard_state().is_err());
+        drop(_held);
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn reconnect_session_and_expiration_prevent_stale_action() {
+        let store = Store::at(isolated_dir("reconnect-stale"));
+        store.ensure_dirs().unwrap();
+        let (old_session, old_consumer) = store.register_reconnect_consumer().unwrap();
+        store.write_reconnect_request().unwrap();
+        drop(old_consumer);
+        assert!(store.write_reconnect_request().is_err());
+        let (session, consumer) = store.register_reconnect_consumer().unwrap();
+        assert_ne!(old_session, session);
+        assert!(store.take_reconnect_request(&session).unwrap().is_none());
+        let mut expired = store.write_reconnect_request().unwrap();
+        expired.expires_ms = Utc::now().timestamp_millis() - 1;
+        atomic_write(
+            &store.reconnect_request_path(),
+            &serde_json::to_vec(&expired).unwrap(),
+        )
+        .unwrap();
+        assert!(store.take_reconnect_request(&session).unwrap().is_none());
+        assert!(!store.reconnect_request_path().exists());
+        drop(consumer);
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
     fn reconnect_request_roundtrip_consumes_once() {
         let dir = isolated_dir("reconnect-req");
         let store = Store::at(&dir);
         store.ensure_dirs().unwrap();
-        assert!(!store.take_reconnect_request().unwrap());
-
-        store.write_reconnect_request().unwrap();
-        assert!(store.take_reconnect_request().unwrap());
-        assert!(!store.take_reconnect_request().unwrap());
-
+        assert!(store.write_reconnect_request().is_err());
+        let (session, consumer) = store.register_reconnect_consumer().unwrap();
+        assert!(store.take_reconnect_request(&session).unwrap().is_none());
+        let req = store.write_reconnect_request().unwrap();
+        let claimed = store.take_reconnect_request(&session).unwrap().unwrap();
+        assert_eq!(req.id, claimed.id);
+        assert!(store.take_reconnect_request(&session).unwrap().is_none());
+        store.reply_to_reconnect(&claimed, true, "issued").unwrap();
+        assert_eq!(
+            store.read_reconnect_reply(&req).unwrap(),
+            Some((true, "issued".into()))
+        );
+        drop(consumer);
         let _ = fs::remove_dir_all(&dir);
     }
 }

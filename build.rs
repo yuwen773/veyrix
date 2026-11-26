@@ -74,6 +74,8 @@ END
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "gnu" {
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        println!("cargo:rustc-link-arg=-Wl,--no-insert-timestamp");
         let obj_path = out_dir.join("veyrix_res.o");
         let windres = env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
         let status = Command::new(&windres)
@@ -90,6 +92,8 @@ END
         }
         println!("cargo:rustc-link-arg={}", obj_path.display());
     } else if target_env == "msvc" {
+        println!("cargo:rerun-if-env-changed=RC");
+        println!("cargo:rustc-link-arg=/Brepro");
         let res_path = out_dir.join("veyrix.res");
         let rc_bin = env::var("RC").unwrap_or_else(|_| "rc.exe".to_string());
         let status = Command::new(&rc_bin)

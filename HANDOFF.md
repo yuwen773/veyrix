@@ -4,6 +4,8 @@
 > 适用对象：后续接手的开发者 / AI Agent / 本机运维  
 > 权威使用说明见 [README.md](README.md)，品牌视觉规范见 [docs/BRAND.md](docs/BRAND.md)。
 
+> R0-D 后续基线见 [离线验证与独立复审交接](docs/R0-D.md)。本页的历史记录对应首次 Git 基线。
+
 ---
 
 ## 1. 背景与核心决策
@@ -98,14 +100,6 @@
 
 ---
 
-## 5. R1 现网切换前置条件与顺序（待用户单独批准）
+## 5. R1 切换门槛
 
-1. 完成对本首次 Git 基线的独立源码复审；
-2. 核对候选二进制 SHA-256 为 `24B3994E2B52EB27CB3A9333C8752D048341C52B7049535DAAF2959550BA6022`；
-3. 获得用户明确批准后，在**管理员 PowerShell** 按严格顺序执行：
-   - 停止并降级旧服务：`Stop-Service AutoNetGuard; Set-Service AutoNetGuard -StartupType Manual`；
-   - 迁移停服后的最终安全状态：`veyrix.exe migrate-state` 并核对输出；
-   - 配置凭据与 Wi-Fi：`veyrix.exe setup`（不清除已迁移暂停）；
-   - 安装并启动新版：`veyrix.exe install`；
-   - 校验状态与 ACL：`& "C:\Program Files\Veyrix\veyrix.exe" status` 与 `icacls "C:\ProgramData\Veyrix\private"`；
-4. 如需回退到 `AutoNetGuard`：先停 `Veyrix` 并设为 `Manual`，检查 `C:\ProgramData\Veyrix\private\guard_state.json` 并保守同步任何新增暂停/待决/断线额度至 `C:\ProgramData\AutoNetGuard\private\guard_state.json`，再重启 `AutoNetGuard`。
+R1 保持 NO-GO。先复审 [R0-D 基线](docs/R0-D.md) 并补齐隔离 Windows 验收，再经项目所有者批准，按 [README 的迁移与回退流程](README.md#8-安装升级回滚与从-autonetguard-切换) 执行。

@@ -313,7 +313,7 @@ pub fn connect_profile(
 
 pub fn disconnect_interface(interface_id: &str, target_profile: &str) -> Result<WifiActionResult> {
     let link = read_link(interface_id, target_profile)?;
-    if !matches!(link.state, WifiState::Ready | WifiState::WaitingForAddress) {
+    if link.state != WifiState::Ready {
         return Ok(WifiActionResult::Skipped(format!(
             "当前状态不执行主动断线：{}",
             link.state.label()
@@ -321,6 +321,11 @@ pub fn disconnect_interface(interface_id: &str, target_profile: &str) -> Result<
     }
     let target_guid = parse_guid(interface_id)?;
     let client = WlanHandle::open()?;
+    if query_current_profile(client.0, &target_guid)? != target_profile {
+        return Ok(WifiActionResult::Skipped(
+            "调用前目标 Wi-Fi 配置已变化".into(),
+        ));
+    }
     let rc = unsafe { WlanDisconnect(client.0, &target_guid, ptr::null()) };
     if rc == ERROR_SUCCESS {
         Ok(WifiActionResult::Issued)

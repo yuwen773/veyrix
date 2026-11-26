@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceDependency, ServiceErrorControl,
     ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
@@ -24,8 +25,9 @@ use windows_sys::Win32::System::Services::{
 use crate::interlock::{self, InstallLease};
 use crate::service::SERVICE_NAME;
 use crate::store::{
-    GuardMigrationOutcome, LEGACY_AUTONETGUARD_DATA_DIR, Store,
-    path_is_reparse_point as store_path_is_reparse_point, set_directory_acl,
+    GuardMigrationOutcome, LEGACY_AUTONETGUARD_DATA_DIR, Store, atomic_write,
+    ensure_secure_directory, pin_directory, set_directory_acl, verify_directory_acl,
+    verify_object_acl, verify_regular_object,
 };
 
 /// 全部需与 Veyrix 严格互斥的旧版服务名（原 C# `AutoNet` 与过渡版 Rust `AutoNetGuard`）。
@@ -165,6 +167,24 @@ pub fn legacy_service_status_for(name: &'static str) -> LegacyServiceStatus {
 }
 
 /// 返回所有旧版服务的当前状态列表（用于 `status` 展示与安装检查）。
+pub fn require_service_disabled(name: &str, allow_missing: bool) -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(
+        name,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+    ) {
+        Ok(service) => service,
+        Err(err) if allow_missing && is_service_missing(&err) => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("无法确认 {name} 已停写")),
+    };
+    if service.query_status()?.current_state != ServiceState::Stopped
+        || service.query_config()?.start_type != ServiceStartType::Disabled
+    {
+        bail!("迁移前须停止并禁用 {name}");
+    }
+    Ok(())
+}
+
 pub fn all_legacy_statuses() -> Vec<LegacyServiceStatus> {
     LEGACY_SERVICE_NAMES
         .iter()
@@ -175,10 +195,6 @@ pub fn all_legacy_statuses() -> Vec<LegacyServiceStatus> {
 /// 返回首个存在冲突的旧版服务（任一旧服务运行、过渡态、开机自启或查询失败即返回 `Some`）。
 pub fn find_legacy_conflict() -> Option<LegacyServiceStatus> {
     all_legacy_statuses().into_iter().find(|s| s.conflicts())
-}
-
-pub fn path_is_reparse_point(path: &Path) -> Result<bool> {
-    store_path_is_reparse_point(path)
 }
 
 /// 升级/安装前采集的完整 SCM 与二进制快照，供失败时精确全量回滚。
@@ -217,6 +233,124 @@ impl ScmConfigSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstallJournal {
+    version: u32,
+    original: ServiceRestorePoint,
+    modifying: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServiceRestorePoint {
+    existed: bool,
+    was_running: bool,
+    had_previous_binary: bool,
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    raw_binary_path: OsString,
+    dependencies: Vec<OsString>,
+    display_name: OsString,
+    account_name: Option<OsString>,
+    description: Option<OsString>,
+    failure_actions: Option<FailureActionsRestorePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FailureActionsRestorePoint {
+    reset_period: u32,
+    reboot_msg: Option<OsString>,
+    command: Option<OsString>,
+    actions: Vec<(i32, u32)>,
+}
+
+impl From<&ScmConfigSnapshot> for ServiceRestorePoint {
+    fn from(snap: &ScmConfigSnapshot) -> Self {
+        Self {
+            existed: snap.existed,
+            was_running: snap.was_running,
+            had_previous_binary: snap.had_previous_binary,
+            service_type: snap.service_type.bits(),
+            start_type: snap.start_type.to_raw(),
+            error_control: snap.error_control.to_raw(),
+            raw_binary_path: snap.raw_binary_path.clone(),
+            dependencies: snap
+                .dependencies
+                .iter()
+                .map(ServiceDependency::to_system_identifier)
+                .collect(),
+            display_name: snap.display_name.clone(),
+            account_name: snap.account_name.clone(),
+            description: snap.description.clone(),
+            failure_actions: snap.failure_actions.as_ref().map(|actions| {
+                FailureActionsRestorePoint {
+                    reset_period: actions.reset_period.to_raw(),
+                    reboot_msg: actions.reboot_msg.clone(),
+                    command: actions.command.clone(),
+                    actions: actions
+                        .actions
+                        .iter()
+                        .flatten()
+                        .map(|action| {
+                            (action.action_type.to_raw(), action.delay.as_millis() as u32)
+                        })
+                        .collect(),
+                }
+            }),
+        }
+    }
+}
+
+impl ServiceRestorePoint {
+    fn decode(&self) -> Result<ScmConfigSnapshot> {
+        let failure_actions = self
+            .failure_actions
+            .as_ref()
+            .map(|actions| -> Result<_> {
+                Ok(ServiceFailureActions {
+                    reset_period: ServiceFailureResetPeriod::from_raw(actions.reset_period),
+                    reboot_msg: actions.reboot_msg.clone(),
+                    command: actions.command.clone(),
+                    actions: Some(
+                        actions
+                            .actions
+                            .iter()
+                            .map(|&(kind, delay)| {
+                                Ok(ServiceAction {
+                                    action_type: ServiceActionType::from_raw(kind)?,
+                                    delay: Duration::from_millis(u64::from(delay)),
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                })
+            })
+            .transpose()?;
+        if self.existed && failure_actions.is_none() {
+            bail!("安装日志缺少失败动作快照");
+        }
+        Ok(ScmConfigSnapshot {
+            existed: self.existed,
+            was_running: self.was_running,
+            had_previous_binary: self.had_previous_binary,
+            service_type: ServiceType::from_bits(self.service_type).context("无效的服务类型")?,
+            start_type: ServiceStartType::from_raw(self.start_type)?,
+            error_control: ServiceErrorControl::from_raw(self.error_control)?,
+            raw_binary_path: self.raw_binary_path.clone(),
+            dependencies: self
+                .dependencies
+                .iter()
+                .cloned()
+                .map(ServiceDependency::from_system_identifier)
+                .collect(),
+            display_name: self.display_name.clone(),
+            account_name: self.account_name.clone(),
+            description: self.description.clone(),
+            failure_actions,
+        })
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RollbackReport {
     pub restored: Vec<String>,
@@ -241,28 +375,23 @@ impl RollbackReport {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct InstallProgress {
-    copied_binary: bool,
-    created_service: bool,
-    modified_config: bool,
-    modified_description: bool,
-    modified_failure_actions: bool,
-    attempted_start: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct InstallOutcome {
     pub migrated_guard_state: GuardMigrationOutcome,
-    pub started: bool,
     pub start_type: ServiceStartType,
+    pub configured: bool,
 }
 
 /// SCM 安装/升级操作的内部抽象层：生产使用 `Win32ScmOps`，单测可注入各类故障验证回滚。
 trait ScmOps {
     fn acquire_install_lock(&mut self) -> Result<Box<dyn Any>>;
-    fn find_legacy_conflict(&self) -> Option<LegacyServiceStatus>;
+    fn find_legacy_conflict(&self) -> Option<String>;
     fn prepare_storage_and_acls(&mut self) -> Result<()>;
+    fn load_journal(&mut self) -> Result<Option<InstallJournal>>;
+    fn save_journal(&mut self, journal: &InstallJournal) -> Result<()>;
+    fn clear_journal(&mut self) -> Result<()>;
+    fn lock_idle_guardian(&self) -> Result<Box<dyn Any>>;
+    fn validate_config(&self) -> Result<bool>;
     fn migrate_legacy_guard_state(&mut self) -> Result<GuardMigrationOutcome>;
     fn snapshot_existing(&self) -> Result<ScmConfigSnapshot>;
     fn check_foreground_guardian_conflict(&self, service_was_running: bool) -> Result<()>;
@@ -272,7 +401,7 @@ trait ScmOps {
     fn apply_service_config(&mut self, existed: bool, start_type: ServiceStartType) -> Result<()>;
     fn apply_description(&mut self, description: &str) -> Result<()>;
     fn apply_failure_actions(&mut self, actions: ServiceFailureActions) -> Result<()>;
-    fn start_and_wait_running(&mut self) -> Result<()>;
+    fn start_and_wait_running(&mut self, handoff: bool) -> Result<()>;
 
     // 回滚动作
     fn stop_service_for_rollback(&mut self) -> Result<()>;
@@ -309,19 +438,27 @@ fn default_failure_actions() -> ServiceFailureActions {
 fn install_with_ops(ops: &mut dyn ScmOps, allow_coexist: bool) -> Result<InstallOutcome> {
     let _install_lock = ops.acquire_install_lock()?;
 
+    if let Some(journal) = ops.load_journal()? {
+        ops.prepare_storage_and_acls()?;
+        if journal.version != 1 {
+            bail!("无法识别安装事务日志版本 {}", journal.version);
+        }
+        let report = rollback_with_ops(ops, &journal);
+        if !report.failed.is_empty() {
+            bail!(
+                "恢复中断的安装失败，已保留备份和事务日志。{}",
+                report.format_summary()
+            );
+        }
+        ops.clear_journal()?;
+        eprintln!("已恢复上一次未完成的安装。{}", report.format_summary());
+    }
     let legacy = ops.find_legacy_conflict();
-    if let Some(conflict) = legacy
+    if let Some(conflict) = &legacy
         && !allow_coexist
     {
         bail!(
-            "检测到{}。\n\
-             两个自愈服务同时接管 Wi-Fi 会互相抢连，因此拒绝安装。\n\
-             请任选其一：\n\
-             1) 停用旧服务并取消开机自启：Stop-Service {}; Set-Service {} -StartupType Manual\n\
-             2) 仅安装新版文件、设为手动启动且不启动：veyrix install --allow-coexist",
-            conflict.summary(),
-            conflict.name,
-            conflict.name
+            "检测到旧版守护冲突：{conflict}。请先完成停写，或使用 install --allow-coexist 仅安装。"
         );
     }
     if allow_coexist && legacy.is_none() {
@@ -331,154 +468,124 @@ fn install_with_ops(ops: &mut dyn ScmOps, allow_coexist: bool) -> Result<Install
         );
     }
 
-    // 先完成目录、ACL 与快照采集等准备工作，再停止正在运行的服务，避免“停了服务却没装成”。
     ops.prepare_storage_and_acls()?;
+    let configured = ops.validate_config()?;
     let snap = ops.snapshot_existing()?;
     ops.check_foreground_guardian_conflict(snap.was_running)?;
-
-    // 在修改二进制/服务前保守迁移过渡版 AutoNetGuard 的安全状态（若旧服务已停，此即最终状态）。
-    let migrated_guard_state = ops.migrate_legacy_guard_state()?;
-
     if snap.had_previous_binary {
         ops.backup_binary()?;
     }
 
-    if snap.existed {
-        ops.stop_existing_service()?;
-    }
-
+    let mut journal = InstallJournal {
+        version: 1,
+        original: (&snap).into(),
+        modifying: false,
+    };
+    ops.save_journal(&journal)?;
     let start_type = if allow_coexist {
         ServiceStartType::OnDemand
     } else {
         ServiceStartType::AutoStart
     };
-    let mut progress = InstallProgress::default();
-
-    let apply_result: Result<bool> = (|| {
-        // 标记在复制开始前即置位，确保即使发生“部分复制失败”也能通过回滚清理/从备份还原。
-        progress.copied_binary = true;
-        ops.copy_new_binary()?;
-
-        ops.apply_service_config(snap.existed, start_type)?;
+    let apply_result = (|| -> Result<GuardMigrationOutcome> {
         if snap.existed {
-            progress.modified_config = true;
-        } else {
-            progress.created_service = true;
+            ops.stop_existing_service()?;
         }
-
-        ops.apply_description(SERVICE_DESCRIPTION)?;
-        progress.modified_description = true;
-
-        ops.apply_failure_actions(default_failure_actions())?;
-        progress.modified_failure_actions = true;
-
-        let should_start = if allow_coexist {
-            snap.was_running
+        let guardian = ops.lock_idle_guardian()?;
+        let migrated = if allow_coexist {
+            GuardMigrationOutcome::NotNeeded
         } else {
-            true
+            ops.migrate_legacy_guard_state()?
         };
-        if should_start {
-            progress.attempted_start = true;
-            ops.start_and_wait_running()?;
+        journal.modifying = true;
+        ops.save_journal(&journal)?;
+        ops.copy_new_binary()?;
+        ops.apply_service_config(snap.existed, start_type)?;
+        ops.apply_description(SERVICE_DESCRIPTION)?;
+        ops.apply_failure_actions(default_failure_actions())?;
+        if !allow_coexist {
+            ops.start_and_wait_running(true)?;
         }
-        Ok(should_start)
+        drop(guardian);
+        ops.clear_journal()?;
+        Ok(migrated)
     })();
 
     match apply_result {
-        Ok(started) => Ok(InstallOutcome {
+        Ok(migrated_guard_state) => Ok(InstallOutcome {
             migrated_guard_state,
-            started,
             start_type,
+            configured,
         }),
         Err(err) => {
-            let report = rollback_with_ops(ops, &snap, progress);
+            let report = rollback_with_ops(ops, &journal);
             let summary = report.format_summary();
-            eprintln!("{summary}");
-            Err(err.context(format!("安装/升级失败；{summary}")))
+            if report.failed.is_empty() {
+                ops.clear_journal().with_context(|| {
+                    format!("已恢复安装状态但无法清理事务日志。{summary}。原始错误：{err:#}")
+                })?;
+            }
+            Err(err.context(format!("安装/升级失败。{summary}")))
         }
     }
 }
 
-fn rollback_with_ops(
-    ops: &mut dyn ScmOps,
-    snap: &ScmConfigSnapshot,
-    progress: InstallProgress,
-) -> RollbackReport {
+fn rollback_with_ops(ops: &mut dyn ScmOps, journal: &InstallJournal) -> RollbackReport {
     let mut report = RollbackReport::default();
+    let mut record = |label: &str, result: Result<()>| match result {
+        Ok(()) => report.restored.push(label.into()),
+        Err(err) => report.failed.push(format!("{label}：{err:#}")),
+    };
 
-    if progress.attempted_start {
-        match ops.stop_service_for_rollback() {
-            Ok(()) => report.restored.push("已停止异常过渡态服务".into()),
-            Err(err) => report.failed.push(format!("停止失败的新服务失败：{err:#}")),
+    let snap = match journal.original.decode() {
+        Ok(snap) => snap,
+        Err(err) => {
+            record("解码安装事务快照失败", Err(err));
+            return report;
+        }
+    };
+    if snap.existed || journal.modifying {
+        let stopped = ops.stop_service_for_rollback();
+        let can_restore = stopped.is_ok();
+        record("确认服务已停止", stopped);
+        if !can_restore {
+            return report;
         }
     }
+    let guardian = match ops.lock_idle_guardian() {
+        Ok(guardian) => guardian,
+        Err(err) => {
+            record("取得回滚排他操作权失败", Err(err));
+            return report;
+        }
+    };
 
-    if !snap.existed {
-        // 首次安装失败：清理本次新建的服务与复制出的二进制，不留下半残状态。
-        if progress.created_service {
-            match ops.delete_created_service() {
-                Ok(()) => report
-                    .restored
-                    .push("已删除未完成创建的 Windows 服务".into()),
-                Err(err) => report.failed.push(format!("删除新建服务失败：{err:#}")),
+    if journal.modifying {
+        if !snap.existed {
+            record("删除本次安装的服务", ops.delete_created_service());
+        }
+        if snap.had_previous_binary {
+            record("从备份恢复二进制", ops.restore_binary_from_backup());
+        } else {
+            record("清理本次安装的二进制", ops.remove_new_binary());
+        }
+        if snap.existed {
+            record("还原服务配置", ops.restore_service_config(&snap));
+            record(
+                "还原服务描述",
+                ops.restore_description(snap.description.as_ref()),
+            );
+            if let Some(actions) = &snap.failure_actions {
+                record("还原失败重启策略", ops.restore_failure_actions(actions));
             }
         }
-        if progress.copied_binary {
-            if snap.had_previous_binary {
-                match ops.restore_binary_from_backup() {
-                    Ok(()) => report.restored.push("已从备份恢复原有可执行文件".into()),
-                    Err(err) => report
-                        .failed
-                        .push(format!("恢复原有可执行文件失败：{err:#}")),
-                }
-            } else {
-                match ops.remove_new_binary() {
-                    Ok(()) => report
-                        .restored
-                        .push("已清理未完成复制的新可执行文件".into()),
-                    Err(err) => report.failed.push(format!("清理新可执行文件失败：{err:#}")),
-                }
-            }
-        }
-        return report;
     }
 
-    // 升级失败：按顺序完整还原二进制、SCM 配置（含启动类型/命令行/依赖）、描述、失败策略与原运行态。
-    if progress.copied_binary && snap.had_previous_binary {
-        match ops.restore_binary_from_backup() {
-            Ok(()) => report.restored.push("已恢复旧版可执行文件".into()),
-            Err(err) => report
-                .failed
-                .push(format!("恢复旧版可执行文件失败：{err:#}")),
-        }
-    }
-    if progress.modified_config {
-        match ops.restore_service_config(snap) {
-            Ok(()) => report.restored.push(format!(
-                "已还原服务完整配置（含启动类型 {:?}）",
-                snap.start_type
-            )),
-            Err(err) => report.failed.push(format!("还原服务配置失败：{err:#}")),
-        }
-    }
-    if progress.modified_description {
-        match ops.restore_description(snap.description.as_ref()) {
-            Ok(()) => report.restored.push("已还原服务描述".into()),
-            Err(err) => report.failed.push(format!("还原服务描述失败：{err:#}")),
-        }
-    }
-    if progress.modified_failure_actions
-        && let Some(actions) = &snap.failure_actions
-    {
-        match ops.restore_failure_actions(actions) {
-            Ok(()) => report.restored.push("已还原失败自动重启策略".into()),
-            Err(err) => report.failed.push(format!("还原失败重启策略失败：{err:#}")),
-        }
-    }
-    if snap.was_running {
-        match ops.start_and_wait_running() {
-            Ok(()) => report.restored.push("已恢复旧版服务运行状态".into()),
-            Err(err) => report.failed.push(format!("重新启动旧版服务失败：{err:#}")),
+    drop(guardian);
+    if snap.was_running && report.failed.is_empty() {
+        match ops.start_and_wait_running(false) {
+            Ok(()) => report.restored.push("恢复旧版服务运行状态".into()),
+            Err(err) => report.failed.push(format!("恢复旧版服务运行状态：{err:#}")),
         }
     }
     report
@@ -490,6 +597,7 @@ struct Win32ScmOps<'a> {
     target_exe: PathBuf,
     backup_exe: PathBuf,
     current_exe: PathBuf,
+    install_pins: Vec<fs::File>,
 }
 
 impl<'a> Win32ScmOps<'a> {
@@ -504,28 +612,78 @@ impl ScmOps for Win32ScmOps<'_> {
         Ok(Box::new(InstallLease::acquire()?))
     }
 
-    fn find_legacy_conflict(&self) -> Option<LegacyServiceStatus> {
-        find_legacy_conflict()
+    fn find_legacy_conflict(&self) -> Option<String> {
+        interlock::legacy_service_conflict()
     }
 
     fn prepare_storage_and_acls(&mut self) -> Result<()> {
-        assert_not_reparse_point(&self.install_dir)?;
-        assert_not_reparse_point(&self.target_exe)?;
-        assert_not_reparse_point(&self.backup_exe)?;
-        fs::create_dir_all(&self.install_dir)
-            .with_context(|| format!("创建安装目录失败：{}", self.install_dir.display()))?;
-        set_directory_acl(&self.install_dir, true)?;
+        let parent = self.install_dir.parent().context("安装目录缺少父路径")?;
+        self.install_pins.push(pin_directory(parent)?);
+        ensure_secure_directory(&self.install_dir, true)?;
+        self.install_pins.push(pin_directory(&self.install_dir)?);
+        verify_directory_acl(&self.install_dir, true)?;
+        for path in [&self.target_exe, &self.backup_exe] {
+            if path.try_exists()? {
+                verify_regular_object(path)?;
+                verify_object_acl(path, true, false)?;
+                set_directory_acl(path, true)?;
+                verify_directory_acl(path, true)?;
+            }
+        }
         self.store.prepare_private_storage()?;
+        self.install_pins.extend(self.store.pin_storage()?);
         Ok(())
     }
 
+    fn load_journal(&mut self) -> Result<Option<InstallJournal>> {
+        let path = self.store.install_journal_path();
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let _pins = self.store.pin_storage()?;
+        self.store.verify_runtime_storage()?;
+        verify_regular_object(&path)?;
+        Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    }
+
+    fn save_journal(&mut self, journal: &InstallJournal) -> Result<()> {
+        atomic_write(
+            &self.store.install_journal_path(),
+            &serde_json::to_vec(journal)?,
+        )
+    }
+
+    fn clear_journal(&mut self) -> Result<()> {
+        remove_file_if_present(&self.store.install_journal_path())
+    }
+
+    fn lock_idle_guardian(&self) -> Result<Box<dyn Any>> {
+        Ok(Box::new(interlock::lock_idle_guardian()?))
+    }
+
+    fn validate_config(&self) -> Result<bool> {
+        let configured = self.store.load_config()?.is_some();
+        self.store.load_credentials()?;
+        self.store.load_guard_state()?;
+        Ok(configured)
+    }
+
     fn migrate_legacy_guard_state(&mut self) -> Result<GuardMigrationOutcome> {
-        self.store
-            .migrate_legacy_guard_state_from(Path::new(LEGACY_AUTONETGUARD_DATA_DIR))
+        if let Some(conflict) = interlock::legacy_service_conflict() {
+            bail!("迁移时旧版仍未停写：{conflict}");
+        }
+        let _state = self.store.lock_guard_state()?;
+        let legacy = Store::at(LEGACY_AUTONETGUARD_DATA_DIR);
+        if !self.store.load_guard_state()?.legacy_imported
+            && legacy.guard_state_path().try_exists()?
+        {
+            require_service_disabled("AutoNetGuard", true)?;
+        }
+        self.store.migrate_legacy_guard_state_from(legacy.root())
     }
 
     fn snapshot_existing(&self) -> Result<ScmConfigSnapshot> {
-        let had_previous_binary = self.target_exe.exists();
+        let had_previous_binary = self.target_exe.try_exists()?;
         let manager = self.open_manager(ServiceManagerAccess::CONNECT)?;
         let svc = match manager.open_service(
             SERVICE_NAME,
@@ -540,16 +698,33 @@ impl ScmOps for Win32ScmOps<'_> {
             }
         };
 
-        let was_running = svc
+        let state = svc
             .query_status()
             .context("查询已有服务运行状态失败")?
-            .current_state
-            == ServiceState::Running;
+            .current_state;
+        if !matches!(state, ServiceState::Running | ServiceState::Stopped) {
+            bail!("现有服务处于过渡状态，请在状态稳定后再安装");
+        }
+        let was_running = state == ServiceState::Running;
         let cfg = svc
             .query_config()
             .context("采集已有服务 SCM 配置快照失败")?;
-        let failure_actions = svc.get_failure_actions().ok();
-        let description = query_service_description_win32(SERVICE_NAME).ok().flatten();
+        if cfg.service_type != ServiceType::OWN_PROCESS
+            || cfg
+                .account_name
+                .as_ref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case("LocalSystem"))
+        {
+            bail!("仅支持升级以 LocalSystem 运行的独立 Veyrix 服务");
+        }
+        if was_running && cfg.start_type == ServiceStartType::Disabled {
+            bail!("当前服务正在运行但启动类型为禁用，无法保证恢复原运行态");
+        }
+        let failure_actions = Some(
+            svc.get_failure_actions()
+                .context("读取已有服务失败动作失败")?,
+        );
+        let description = query_service_description_win32(SERVICE_NAME)?;
 
         Ok(ScmConfigSnapshot {
             existed: true,
@@ -578,9 +753,7 @@ impl ScmOps for Win32ScmOps<'_> {
     }
 
     fn backup_binary(&mut self) -> Result<()> {
-        fs::copy(&self.target_exe, &self.backup_exe)
-            .with_context(|| format!("备份旧二进制失败：{}", self.target_exe.display()))?;
-        Ok(())
+        copy_binary_atomically(&self.target_exe, &self.backup_exe).context("备份旧二进制失败")
     }
 
     fn stop_existing_service(&mut self) -> Result<()> {
@@ -596,7 +769,7 @@ impl ScmOps for Win32ScmOps<'_> {
 
     fn copy_new_binary(&mut self) -> Result<()> {
         if !same_path(&self.current_exe, &self.target_exe) {
-            fs::copy(&self.current_exe, &self.target_exe)
+            copy_binary_atomically(&self.current_exe, &self.target_exe)
                 .with_context(|| format!("复制可执行文件到 {} 失败", self.target_exe.display()))?;
         }
         Ok(())
@@ -662,7 +835,7 @@ impl ScmOps for Win32ScmOps<'_> {
         Ok(())
     }
 
-    fn start_and_wait_running(&mut self) -> Result<()> {
+    fn start_and_wait_running(&mut self, handoff: bool) -> Result<()> {
         let manager = self.open_manager(ServiceManagerAccess::CONNECT)?;
         let svc = manager
             .open_service(
@@ -670,7 +843,14 @@ impl ScmOps for Win32ScmOps<'_> {
                 ServiceAccess::START | ServiceAccess::QUERY_STATUS,
             )
             .context("打开服务以启动失败")?;
-        svc.start(&[] as &[&str]).context("启动服务失败")?;
+        if let Some(conflict) = interlock::legacy_service_conflict() {
+            bail!("旧版守护存在冲突，服务启动被阻止：{conflict}");
+        }
+        if svc.query_status()?.current_state == ServiceState::Running {
+            bail!("服务已在安装启动授权之外启动");
+        }
+        let (token, _ticket) = InstallLease::service_start_ticket(handoff)?;
+        svc.start(&[token]).context("启动服务失败")?;
         wait_for_state(&svc, ServiceState::Running, Duration::from_secs(20))
     }
 
@@ -688,39 +868,52 @@ impl ScmOps for Win32ScmOps<'_> {
 
     fn delete_created_service(&mut self) -> Result<()> {
         let manager = self.open_manager(ServiceManagerAccess::CONNECT)?;
-        let svc = manager
-            .open_service(
-                SERVICE_NAME,
-                ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-            )
-            .context("打开待清理的新建服务失败")?;
-        let _ = stop_service_and_wait(&svc, Duration::from_secs(10));
+        let svc = match manager.open_service(
+            SERVICE_NAME,
+            ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
+        ) {
+            Ok(svc) => svc,
+            Err(err) if is_service_missing(&err) => return Ok(()),
+            Err(err) => return Err(err).context("打开待清理的新建服务失败"),
+        };
+        if svc.query_status()?.current_state != ServiceState::Stopped {
+            bail!("待清理的新建服务尚未停止");
+        }
         svc.delete().context("删除未完成创建的服务失败")?;
         Ok(())
     }
 
     fn remove_new_binary(&mut self) -> Result<()> {
-        if self.target_exe.exists() && !same_path(&self.current_exe, &self.target_exe) {
-            fs::remove_file(&self.target_exe).with_context(|| {
-                format!("删除新复制的二进制失败：{}", self.target_exe.display())
-            })?;
+        if same_path(&self.current_exe, &self.target_exe) && self.target_exe.try_exists()? {
+            bail!("请从安装目录外运行安装器以恢复事务");
         }
-        Ok(())
+        remove_file_if_present(&self.target_exe).context("删除本次安装的二进制失败")
     }
 
     fn restore_binary_from_backup(&mut self) -> Result<()> {
-        fs::copy(&self.backup_exe, &self.target_exe).with_context(|| {
-            format!(
-                "从备份 {} 恢复 {} 失败",
-                self.backup_exe.display(),
-                self.target_exe.display()
-            )
-        })?;
-        Ok(())
+        verify_regular_object(&self.backup_exe)?;
+        verify_directory_acl(&self.backup_exe, true)?;
+        copy_binary_atomically(&self.backup_exe, &self.target_exe)
+            .context("从受保护的备份原子恢复二进制失败")
     }
 
     fn restore_service_config(&mut self, snap: &ScmConfigSnapshot) -> Result<()> {
-        restore_service_config_win32(SERVICE_NAME, snap)
+        restore_service_config_win32(SERVICE_NAME, snap)?;
+        let manager = self.open_manager(ServiceManagerAccess::CONNECT)?;
+        let config = manager
+            .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)?
+            .query_config()?;
+        if config.service_type != snap.service_type
+            || config.start_type != snap.start_type
+            || config.error_control != snap.error_control
+            || config.executable_path.as_os_str() != snap.raw_binary_path
+            || config.display_name != snap.display_name
+            || config.dependencies != snap.dependencies
+            || config.account_name != snap.account_name
+        {
+            bail!("还原后的 SCM 配置与快照不一致");
+        }
+        Ok(())
     }
 
     fn restore_description(&mut self, desc: Option<&OsString>) -> Result<()> {
@@ -732,6 +925,13 @@ impl ScmOps for Win32ScmOps<'_> {
             .map(OsString::as_os_str)
             .unwrap_or_else(|| OsStr::new(""));
         svc.set_description(text).context("还原服务描述失败")?;
+        if query_service_description_win32(SERVICE_NAME)?
+            .as_deref()
+            .unwrap_or_default()
+            != text
+        {
+            bail!("还原后的服务描述与快照不一致");
+        }
         Ok(())
     }
 
@@ -743,13 +943,42 @@ impl ScmOps for Win32ScmOps<'_> {
                 ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
             )
             .context("打开服务以还原失败重启策略失败")?;
-        svc.update_failure_actions(actions.clone())
+        let mut restored = actions.clone();
+        let clear_actions = restored.actions.as_ref().is_none_or(Vec::is_empty);
+        restored.reboot_msg = Some(restored.reboot_msg.unwrap_or_default());
+        restored.command = Some(restored.command.unwrap_or_default());
+        restored.actions = Some(restored.actions.unwrap_or_default());
+        svc.update_failure_actions(restored)
             .context("还原服务失败重启策略失败")?;
+        let manager = self.open_manager(ServiceManagerAccess::CONNECT)?;
+        let readback = manager
+            .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)?
+            .get_failure_actions()?;
+        let text_matches = |a: &Option<OsString>, b: &Option<OsString>| {
+            a.as_deref().unwrap_or_default() == b.as_deref().unwrap_or_default()
+        };
+        let action_key = |a: &ServiceFailureActions| {
+            a.actions
+                .iter()
+                .flatten()
+                .map(|action| (action.action_type.to_raw(), action.delay))
+                .collect::<Vec<_>>()
+        };
+        if (!clear_actions && readback.reset_period.to_raw() != actions.reset_period.to_raw())
+            || !text_matches(&readback.command, &actions.command)
+            || !text_matches(&readback.reboot_msg, &actions.reboot_msg)
+            || action_key(&readback) != action_key(actions)
+        {
+            bail!("失败动作回读与快照不一致");
+        }
         Ok(())
     }
 }
 
 pub fn install_service(store: &Store, allow_coexist: bool) -> Result<()> {
+    if !store.is_default_production_location() {
+        bail!("安装服务须使用固定 Veyrix 数据目录");
+    }
     let install_dir = PathBuf::from(INSTALL_DIR);
     let target_exe = install_dir.join(EXE_NAME);
     let backup_exe = install_dir.join(format!("{EXE_NAME}.bak"));
@@ -761,6 +990,7 @@ pub fn install_service(store: &Store, allow_coexist: bool) -> Result<()> {
         target_exe: target_exe.clone(),
         backup_exe,
         current_exe,
+        install_pins: Vec::new(),
     };
 
     let outcome = install_with_ops(&mut ops, allow_coexist)?;
@@ -783,14 +1013,8 @@ pub fn install_service(store: &Store, allow_coexist: bool) -> Result<()> {
 
     if allow_coexist {
         println!(
-            "已安装服务 `{SERVICE_NAME}` 到 {}（存在旧版服务冲突，新服务设为手动启动且{}）。\n\
-             请先停用旧服务，再重新运行 `veyrix install` 恢复开机自启。",
-            target_exe.display(),
-            if outcome.started {
-                "已恢复原有运行态"
-            } else {
-                "本次未启动"
-            }
+            "已安装服务 `{SERVICE_NAME}` 到 {}，设为手动启动。停用旧版后可运行 `veyrix install` 启用开机自启。",
+            target_exe.display()
         );
         return Ok(());
     }
@@ -802,33 +1026,46 @@ pub fn install_service(store: &Store, allow_coexist: bool) -> Result<()> {
     );
     println!("  程序路径：{}", target_exe.display());
     println!("  数据目录：{}", store.root().display());
-    if store.load_config()?.is_none() {
+    if !outcome.configured {
         println!("  下一步：运行 `veyrix setup` 配置主校园 Wi-Fi 和账号密码。");
     }
     Ok(())
 }
 
 pub fn uninstall_service(store: &Store, purge_data: bool) -> Result<()> {
+    if !store.is_default_production_location() {
+        bail!("卸载服务须使用固定 Veyrix 数据目录");
+    }
     let _install_lock = InstallLease::acquire()?;
+    if store.install_journal_path().try_exists()? {
+        bail!("存在未完成的安装事务，请先执行 install 恢复");
+    }
+    if purge_data {
+        crate::store::validate_purge_target(store.root())?;
+    }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("打开 Windows 服务管理器失败（请使用管理员权限运行）")?;
 
-    match manager.open_service(
+    let service = confirmed_uninstall_target(manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) {
-        Ok(svc) => {
-            stop_service_and_wait(&svc, Duration::from_secs(20))?;
-            svc.delete().context("删除服务失败")?;
-            println!("已停止并卸载服务 `{SERVICE_NAME}`。");
+    ))?;
+    if let Some(svc) = &service {
+        stop_service_and_wait(svc, Duration::from_secs(20))?;
+    }
+    let _guardian = interlock::lock_idle_guardian()?;
+    if let Some(svc) = service {
+        if svc.query_status()?.current_state != ServiceState::Stopped {
+            bail!("服务尚未停止，卸载已中止");
         }
-        Err(_) => {
-            println!("服务 `{SERVICE_NAME}` 当前未安装。");
-        }
+        svc.delete().context("删除服务失败")?;
+        println!("已停止并卸载服务 `{SERVICE_NAME}`。");
+    } else {
+        println!("服务 `{SERVICE_NAME}` 当前未安装。");
     }
 
     if purge_data {
-        if store.root().exists() {
+        if store.root().try_exists()? {
             store.purge()?;
             println!("已清除数据目录：{}", store.root().display());
         }
@@ -839,6 +1076,14 @@ pub fn uninstall_service(store: &Store, purge_data: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn confirmed_uninstall_target<T>(opened: windows_service::Result<T>) -> Result<Option<T>> {
+    match opened {
+        Ok(service) => Ok(Some(service)),
+        Err(err) if is_service_missing(&err) => Ok(None),
+        Err(err) => Err(err).context("无法确认服务状态，卸载已中止"),
+    }
 }
 
 /// 通过 Win32 `QueryServiceConfig2W` 读取服务原描述，供升级失败时无损还原。
@@ -974,12 +1219,26 @@ fn stop_service_and_wait(
     service: &windows_service::service::Service,
     timeout: Duration,
 ) -> Result<()> {
-    let status = service.query_status()?;
-    if status.current_state == ServiceState::Stopped {
-        return Ok(());
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = service.query_status()?;
+        match status.current_state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::Running | ServiceState::Paused => {
+                service.stop().context("SCM 未接受停服请求")?;
+                return wait_for_state(
+                    service,
+                    ServiceState::Stopped,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            bail!("等待服务离开过渡状态超时：{:?}", status.current_state);
+        }
+        thread::sleep(Duration::from_millis(250));
     }
-    let _ = service.stop();
-    wait_for_state(service, ServiceState::Stopped, timeout)
 }
 
 fn wait_for_state(
@@ -989,8 +1248,12 @@ fn wait_for_state(
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if service.query_status()?.current_state == desired {
+        let status = service.query_status()?;
+        if status.current_state == desired {
             return Ok(());
+        }
+        if desired == ServiceState::Running && status.current_state == ServiceState::Stopped {
+            bail!("服务在初始化完成前退出：{:?}", status.exit_code);
         }
         if Instant::now() >= deadline {
             bail!("等待服务进入 {:?} 状态超时", desired);
@@ -999,11 +1262,22 @@ fn wait_for_state(
     }
 }
 
-fn assert_not_reparse_point(path: &Path) -> Result<()> {
-    if store_path_is_reparse_point(path)? {
-        bail!("安全拒绝：目标路径是符号链接/重解析点：{}", path.display());
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
-    Ok(())
+}
+
+fn copy_binary_atomically(source: &Path, target: &Path) -> Result<()> {
+    let bytes = fs::read(source)?;
+    if !fs::read(target).is_ok_and(|previous| previous == bytes) {
+        atomic_write(target, &bytes)?;
+    }
+    verify_regular_object(target)?;
+    set_directory_acl(target, true)?;
+    verify_directory_acl(target, true)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -1089,6 +1363,7 @@ mod tests {
         fail_description: bool,
         fail_failure_actions: bool,
         fail_start_timeout: bool,
+        fail_stop_after_accepted: bool,
         fail_rollback_restore_binary: bool,
         fail_rollback_restore_config: bool,
         fail_rollback_restart: bool,
@@ -1103,6 +1378,7 @@ mod tests {
         current_failure_actions_restored: bool,
         start_calls: u32,
         events: Vec<String>,
+        journal: Option<InstallJournal>,
     }
 
     impl FakeScmOps {
@@ -1145,13 +1421,38 @@ mod tests {
             Ok(Box::new(()))
         }
 
-        fn find_legacy_conflict(&self) -> Option<LegacyServiceStatus> {
-            self.legacy_conflict
+        fn find_legacy_conflict(&self) -> Option<String> {
+            self.legacy_conflict.map(|conflict| conflict.summary())
         }
 
         fn prepare_storage_and_acls(&mut self) -> Result<()> {
             self.events.push("prepare_acl".into());
             Ok(())
+        }
+
+        fn load_journal(&mut self) -> Result<Option<InstallJournal>> {
+            Ok(self.journal.clone())
+        }
+
+        fn save_journal(&mut self, journal: &InstallJournal) -> Result<()> {
+            self.journal = Some(journal.clone());
+            Ok(())
+        }
+
+        fn clear_journal(&mut self) -> Result<()> {
+            self.journal = None;
+            Ok(())
+        }
+
+        fn lock_idle_guardian(&self) -> Result<Box<dyn Any>> {
+            if self.foreground_running {
+                bail!("前台守护仍在运行");
+            }
+            Ok(Box::new(()))
+        }
+
+        fn validate_config(&self) -> Result<bool> {
+            Ok(true)
         }
 
         fn migrate_legacy_guard_state(&mut self) -> Result<GuardMigrationOutcome> {
@@ -1182,6 +1483,9 @@ mod tests {
         fn stop_existing_service(&mut self) -> Result<()> {
             self.service_running = false;
             self.events.push("stop_existing".into());
+            if self.fail_stop_after_accepted {
+                bail!("SCM stopped the service, but the status query failed");
+            }
             Ok(())
         }
 
@@ -1227,7 +1531,7 @@ mod tests {
             Ok(())
         }
 
-        fn start_and_wait_running(&mut self) -> Result<()> {
+        fn start_and_wait_running(&mut self, _handoff: bool) -> Result<()> {
             self.start_calls += 1;
             if self.fail_start_timeout && self.start_calls == 1 {
                 bail!("等待服务进入 Running 状态超时");
@@ -1313,17 +1617,10 @@ mod tests {
 
     #[test]
     fn scm_start_timeout_rolls_back_full_config_start_type_binary_and_running_state() {
-        // 模拟原服务为 AutoStart + Running，本次以 allow_coexist (OnDemand) 升级但在启动阶段超时：
-        // 必须停止过渡服务、还原旧二进制、把启动类型还原回 AutoStart、还原描述与重启策略并重启旧服务！
         let mut ops = FakeScmOps::existing_upgrade_scenario();
-        ops.legacy_conflict = Some(legacy(
-            "AutoNetGuard",
-            ScmState::Running,
-            Some(ServiceStartType::OnDemand),
-        ));
         ops.fail_start_timeout = true;
 
-        let err = install_with_ops(&mut ops, true).unwrap_err();
+        let err = install_with_ops(&mut ops, false).unwrap_err();
         assert!(err.to_string().contains("已完整回滚"));
         assert_eq!(ops.binary_content.as_deref(), Some("old-binary-v0"));
         assert_eq!(ops.current_start_type, Some(ServiceStartType::AutoStart));
@@ -1348,6 +1645,67 @@ mod tests {
         let err2 = install_with_ops(&mut fg, false).unwrap_err();
         assert!(err2.to_string().contains("前台 `veyrix run`"));
         assert!(!fg.service_exists);
+    }
+
+    #[test]
+    fn uninstall_aborts_on_unknown_scm_state() {
+        let winerr = |code| windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code));
+        assert_eq!(confirmed_uninstall_target(Ok(())).unwrap(), Some(()));
+        assert_eq!(
+            confirmed_uninstall_target::<()>(Err(winerr(1060))).unwrap(),
+            None
+        );
+        assert!(confirmed_uninstall_target::<()>(Err(winerr(5))).is_err());
+        assert!(confirmed_uninstall_target::<()>(Err(winerr(1072))).is_err());
+    }
+
+    #[test]
+    fn stop_accepted_followed_by_query_failure_restores_running_state() {
+        let mut ops = FakeScmOps::existing_upgrade_scenario();
+        ops.fail_stop_after_accepted = true;
+        assert!(install_with_ops(&mut ops, false).is_err());
+        assert!(ops.service_running);
+        assert_eq!(ops.binary_content.as_deref(), Some("old-binary-v0"));
+        assert!(!ops.events.iter().any(|event| event == "copy_new"));
+        assert!(ops.journal.is_none());
+    }
+
+    #[test]
+    fn coexist_leaves_originally_running_service_stopped_and_skips_migration() {
+        let mut ops = FakeScmOps::existing_upgrade_scenario();
+        ops.legacy_conflict = Some(legacy(
+            "AutoNetGuard",
+            ScmState::Running,
+            Some(ServiceStartType::OnDemand),
+        ));
+        install_with_ops(&mut ops, true).unwrap();
+        assert_eq!(ops.current_start_type, Some(ServiceStartType::OnDemand));
+        assert_eq!(ops.start_calls, 0);
+        assert!(!ops.service_running);
+        assert!(!ops.events.iter().any(|event| event == "migrate_guard"));
+        assert!(ops.journal.is_none());
+    }
+
+    #[test]
+    fn persisted_install_is_restored_before_retry_writes_new_backup() {
+        let mut ops = FakeScmOps::existing_upgrade_scenario();
+        let original = ops.snapshot.clone().unwrap();
+        let journal = InstallJournal {
+            version: 1,
+            original: (&original).into(),
+            modifying: true,
+        };
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        ops.journal = Some(serde_json::from_slice(&bytes).unwrap());
+        ops.backup_content = ops.binary_content.take();
+        ops.binary_content = Some("previous-interrupted-build".into());
+        ops.service_running = false;
+        install_with_ops(&mut ops, false).unwrap();
+        let index = |event| ops.events.iter().position(|value| value == event).unwrap();
+        assert!(index("rollback_restore_binary") < index("backup"));
+        assert_eq!(ops.backup_content.as_deref(), Some("old-binary-v0"));
+        assert_eq!(ops.binary_content.as_deref(), Some("new-binary-v1"));
+        assert!(ops.journal.is_none());
     }
 
     #[test]
@@ -1376,8 +1734,9 @@ mod tests {
             msg.contains("部分回滚失败"),
             "回滚失败必须明确声明部分回滚失败，实际：{msg}"
         );
-        assert!(msg.contains("恢复旧版可执行文件失败"));
-        assert!(msg.contains("还原服务配置失败"));
-        assert!(msg.contains("重新启动旧版服务失败"));
+        assert!(msg.contains("从备份恢复二进制"));
+        assert!(msg.contains("还原服务配置"));
+        assert_eq!(ops.start_calls, 1);
+        assert!(ops.journal.is_some());
     }
 }

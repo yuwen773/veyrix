@@ -76,8 +76,36 @@ impl PolicySettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyGuardState {
+    pub paused_reason: Option<String>,
+    pub disconnect_attempts: u32,
+    pub submission_pending: bool,
+    pub submission_attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyHandoff {
+    pub before: LegacyGuardState,
+    pub after: LegacyGuardState,
+    pub completed: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedGuardState {
+    #[serde(default)]
+    pub unblock_generation: u64,
+    #[serde(default)]
+    pub legacy_imported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_handoff: Option<LegacyHandoff>,
+    #[serde(default)]
+    pub submission_in_flight: bool,
+    #[serde(default)]
+    pub auth_not_before_ms: Option<i64>,
+    #[serde(default)]
+    pub disconnect_not_before_ms: Option<i64>,
     pub paused_reason: Option<String>,
     pub disconnect_attempts: u32,
     pub submission_pending: bool,
@@ -94,23 +122,33 @@ impl PersistedGuardState {
     }
 
     /// 保守合并（用于 `AutoNetGuard` → `Veyrix` 迁移或回退校验）：
-    /// 保留任一方的安全暂停原因与待决标记，提交/断线计数取较大值，绝不因新建目录而清零安全态。
+    /// 保留任一方的安全暂停原因与待决标记，不同来源的提交/断线计数保守累加，绝不因新建目录而清零安全态。
     pub fn merge_conservative(&self, legacy: &Self) -> Self {
         Self {
             paused_reason: self
                 .paused_reason
                 .clone()
                 .or_else(|| legacy.paused_reason.clone()),
-            disconnect_attempts: self.disconnect_attempts.max(legacy.disconnect_attempts),
+            disconnect_attempts: self
+                .disconnect_attempts
+                .saturating_add(legacy.disconnect_attempts),
             submission_pending: self.submission_pending || legacy.submission_pending,
-            submission_attempts: self.submission_attempts.max(legacy.submission_attempts),
+            submission_attempts: self
+                .submission_attempts
+                .saturating_add(legacy.submission_attempts),
+            submission_in_flight: self.submission_in_flight || legacy.submission_in_flight,
+            auth_not_before_ms: self.auth_not_before_ms.max(legacy.auth_not_before_ms),
+            disconnect_not_before_ms: self
+                .disconnect_not_before_ms
+                .max(legacy.disconnect_not_before_ms),
+            ..self.clone()
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PendingSubmission {
-    sent_at: Instant,
+    retry_at: Instant,
     next_recheck_at: Instant,
     recheck_count: u32,
     attempts: u32,
@@ -141,6 +179,11 @@ pub struct RecoveryPolicy {
     next_wifi_at: Option<Instant>,
 
     auth_attempts: u32,
+    auth_failures_before_submit: u32,
+    unblock_generation: u64,
+    legacy_imported: bool,
+    auth_not_before_ms: Option<i64>,
+    disconnect_not_before_ms: Option<i64>,
     next_auth_at: Option<Instant>,
 
     pending: Option<PendingSubmission>,
@@ -151,13 +194,21 @@ pub struct RecoveryPolicy {
 impl RecoveryPolicy {
     pub fn new(persisted: &PersistedGuardState, now: Instant) -> Self {
         let next_disconnect_at = if persisted.disconnect_attempts > 0 {
-            Some(now + DISCONNECT_COOLDOWN)
+            Some(restore_deadline(
+                now,
+                persisted.disconnect_not_before_ms,
+                DISCONNECT_COOLDOWN,
+            ))
         } else {
             None
         };
         let pending = if persisted.submission_pending {
             Some(PendingSubmission {
-                sent_at: now,
+                retry_at: restore_deadline(
+                    now,
+                    persisted.auth_not_before_ms,
+                    SUBMISSION_UNKNOWN_RETRY_COOLDOWN,
+                ),
                 next_recheck_at: now + Duration::from_secs(2),
                 recheck_count: 0,
                 attempts: persisted.submission_attempts.max(1),
@@ -167,7 +218,15 @@ impl RecoveryPolicy {
             None
         };
         Self {
-            paused_reason: persisted.paused_reason.clone(),
+            paused_reason: persisted.paused_reason.clone().or_else(|| {
+                persisted
+                    .submission_in_flight
+                    .then(|| "上次认证在结果持久化前中止，核验后执行 veyrix unblock".into())
+            }),
+            unblock_generation: persisted.unblock_generation,
+            legacy_imported: persisted.legacy_imported,
+            auth_not_before_ms: persisted.auth_not_before_ms,
+            disconnect_not_before_ms: persisted.disconnect_not_before_ms,
             disconnect_attempts: persisted.disconnect_attempts,
             next_disconnect_at,
             outage_since: None,
@@ -178,7 +237,10 @@ impl RecoveryPolicy {
             wifi_attempts: 0,
             next_wifi_at: None,
             auth_attempts: persisted.submission_attempts,
-            next_auth_at: None,
+            auth_failures_before_submit: 0,
+            next_auth_at: persisted
+                .auth_not_before_ms
+                .map(|at| restore_deadline(now, Some(at), BACKOFF_CEILING)),
             pending,
             safety_pause: false,
         }
@@ -186,6 +248,12 @@ impl RecoveryPolicy {
 
     pub fn snapshot_persisted(&self) -> PersistedGuardState {
         PersistedGuardState {
+            unblock_generation: self.unblock_generation,
+            legacy_imported: self.legacy_imported,
+            legacy_handoff: None,
+            submission_in_flight: self.pending.is_some_and(|p| p.pre_committed),
+            auth_not_before_ms: self.auth_not_before_ms,
+            disconnect_not_before_ms: self.disconnect_not_before_ms,
             paused_reason: self.paused_reason.clone(),
             disconnect_attempts: self.disconnect_attempts,
             submission_pending: self.pending.is_some(),
@@ -199,14 +267,15 @@ impl RecoveryPolicy {
 
     /// 同步外部管理命令（如 `veyrix unblock`）对暂停状态的解除。
     pub fn sync_external_unblock(&mut self, external: &PersistedGuardState) {
-        if self.safety_pause {
-            // 写盘失败/状态不可信时，磁盘上的旧状态可能没有暂停标记，不能据此恢复发包。
-            return;
-        }
-        if self.paused_reason.is_some() && external.paused_reason.is_none() {
+        if external.unblock_generation > self.unblock_generation && external.paused_reason.is_none()
+        {
+            self.unblock_generation = external.unblock_generation;
+            self.safety_pause = false;
             self.paused_reason = None;
             self.pending = None;
             self.auth_attempts = 0;
+            self.auth_failures_before_submit = 0;
+            self.auth_not_before_ms = None;
             self.next_auth_at = None;
         }
     }
@@ -221,10 +290,11 @@ impl RecoveryPolicy {
             .unwrap_or(self.auth_attempts)
             .saturating_add(1);
         PersistedGuardState {
-            paused_reason: self.paused_reason.clone(),
-            disconnect_attempts: self.disconnect_attempts,
             submission_pending: true,
+            submission_in_flight: true,
             submission_attempts: next_attempts,
+            auth_not_before_ms: Some(wall_deadline(SUBMISSION_UNKNOWN_RETRY_COOLDOWN)),
+            ..self.snapshot_persisted()
         }
     }
 
@@ -237,18 +307,14 @@ impl RecoveryPolicy {
             .unwrap_or(self.auth_attempts)
             .saturating_add(1);
         self.pending = Some(PendingSubmission {
-            sent_at: now,
+            retry_at: now + SUBMISSION_UNKNOWN_RETRY_COOLDOWN,
             next_recheck_at: now + Duration::from_secs(2),
             recheck_count: 0,
             attempts: next_attempts,
             pre_committed: true,
         });
         self.auth_attempts = next_attempts;
-    }
-
-    /// 收到管理员显式 `veyrix reconnect` 委托时清除 Wi-Fi 重连冷却，允许本轮立即执行拉回/重连。
-    pub fn reset_wifi_cooldown(&mut self) {
-        self.next_wifi_at = None;
+        self.auth_not_before_ms = Some(wall_deadline(SUBMISSION_UNKNOWN_RETRY_COOLDOWN));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -286,8 +352,9 @@ impl RecoveryPolicy {
                 ((now.saturating_duration_since(s)).as_secs_f64() * 100.0).round() / 100.0
             });
             let since = self.online_since.unwrap_or(now);
-            if self.pending.is_some() {
+            if self.pending.is_some() && !self.is_paused() {
                 self.pending = None;
+                self.auth_not_before_ms = None;
                 persisted_changed = true;
             }
             self.reset_transient();
@@ -297,6 +364,15 @@ impl RecoveryPolicy {
             {
                 self.disconnect_attempts = 0;
                 self.next_disconnect_at = None;
+                self.disconnect_not_before_ms = None;
+                persisted_changed = true;
+            }
+            if self.auth_attempts > 0
+                && !self.is_paused()
+                && now.saturating_duration_since(since) >= ONLINE_RESET_DURATION
+            {
+                self.auth_attempts = 0;
+                self.auth_not_before_ms = None;
                 persisted_changed = true;
             }
             return Decision {
@@ -453,7 +529,9 @@ impl RecoveryPolicy {
                     persisted_changed: true,
                 };
             }
-            if now >= pending.sent_at + SUBMISSION_UNKNOWN_RETRY_COOLDOWN
+            if now >= pending.retry_at
+                && obs.portal == PortalState::NeedsLogin
+                && pending.recheck_count >= 2
                 && cfg.has_credentials
                 && !self.is_paused()
                 && !obs.connectivity.is_dns_unresolved()
@@ -494,6 +572,17 @@ impl RecoveryPolicy {
         // 6. 明确需要登录：执行 Dr.COM 认证。DNS 未解决时提交没有意义，先不发包。
         if obs.portal == PortalState::NeedsLogin && !obs.connectivity.is_dns_unresolved() {
             self.clear_stalled();
+            if self.auth_attempts >= SUBMISSION_MAX_PER_OUTAGE {
+                let reason =
+                    "本次断网的认证提交次数已达上限，请核验后执行 veyrix unblock".to_string();
+                self.paused_reason = Some(reason.clone());
+                return Decision {
+                    action: RecoveryAction::None,
+                    reason,
+                    recovered_after_secs: None,
+                    persisted_changed: true,
+                };
+            }
             if let Some(next) = self.next_auth_at
                 && now < next
             {
@@ -633,6 +722,7 @@ impl RecoveryPolicy {
         self.total_attempts += 1;
         self.disconnect_attempts += 1;
         self.next_disconnect_at = Some(now + DISCONNECT_COOLDOWN);
+        self.disconnect_not_before_ms = Some(wall_deadline(DISCONNECT_COOLDOWN));
         self.clear_stalled();
         true
     }
@@ -664,7 +754,7 @@ impl RecoveryPolicy {
             LoginOutcome::Accepted => {
                 let changed = self.pending.is_some();
                 self.pending = None;
-                self.auth_attempts = 0;
+                self.auth_not_before_ms = None;
                 self.next_auth_at = None;
                 changed
             }
@@ -674,6 +764,7 @@ impl RecoveryPolicy {
             | LoginOutcome::UnsupportedProtocol(_) => {
                 self.paused_reason = Some(outcome.summary());
                 self.pending = None;
+                self.auth_not_before_ms = None;
                 true
             }
             LoginOutcome::SubmissionUnknown(_) => {
@@ -683,25 +774,30 @@ impl RecoveryPolicy {
                     None => self.auth_attempts.saturating_add(1),
                 };
                 self.pending = Some(PendingSubmission {
-                    sent_at: now,
+                    retry_at: now + SUBMISSION_UNKNOWN_RETRY_COOLDOWN,
                     next_recheck_at: now + Duration::from_secs(2),
                     recheck_count: 0,
                     attempts,
                     pre_committed: false,
                 });
                 self.auth_attempts = attempts;
+                self.auth_not_before_ms = Some(wall_deadline(SUBMISSION_UNKNOWN_RETRY_COOLDOWN));
                 true
             }
             LoginOutcome::PreconditionNotMet(_) | LoginOutcome::TransientError(_) => {
-                // 若凭据尚未发出（pre_committed 为 false），仅做退避重试；若已发出则不应进入此分支。
-                let had_pre = self.pending.is_some_and(|p| p.pre_committed);
-                if had_pre {
+                let submitted = self.pending.is_some_and(|p| p.pre_committed);
+                if submitted {
                     self.pending = None;
+                    let delay = self.retry_delay(self.auth_attempts, now);
+                    self.next_auth_at = Some(now + delay);
+                    self.auth_not_before_ms = Some(wall_deadline(delay));
+                } else {
+                    self.auth_failures_before_submit =
+                        self.auth_failures_before_submit.saturating_add(1);
+                    let delay = self.retry_delay(self.auth_failures_before_submit, now);
+                    self.next_auth_at = Some(now + delay);
                 }
-                self.auth_attempts += 1;
-                let delay = self.retry_delay(self.auth_attempts, now);
-                self.next_auth_at = Some(now + delay);
-                had_pre
+                submitted
             }
             LoginOutcome::PreSubmitAborted(_) => unreachable!(),
         }
@@ -729,10 +825,23 @@ impl RecoveryPolicy {
         self.total_attempts = 0;
         self.wifi_attempts = 0;
         self.next_wifi_at = None;
-        self.auth_attempts = 0;
-        self.next_auth_at = None;
+        self.auth_failures_before_submit = 0;
         self.clear_stalled();
     }
+}
+
+fn wall_deadline(delay: Duration) -> i64 {
+    chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64
+}
+
+fn restore_deadline(now: Instant, wall_ms: Option<i64>, limit: Duration) -> Instant {
+    let remaining = wall_ms.map_or(limit, |at| {
+        let ms = at
+            .saturating_sub(chrono::Utc::now().timestamp_millis())
+            .max(0);
+        Duration::from_millis(ms as u64).min(limit)
+    });
+    now + remaining
 }
 
 #[cfg(test)]
@@ -1103,7 +1212,10 @@ mod tests {
         p.disconnect_attempts = 2;
         assert!(p.is_paused());
 
-        p.sync_external_unblock(&PersistedGuardState::default());
+        p.sync_external_unblock(&PersistedGuardState {
+            unblock_generation: 1,
+            ..PersistedGuardState::default()
+        });
         assert!(!p.is_paused());
         assert_eq!(p.disconnect_attempts, 2, "解除认证暂停不应重置断线额度");
     }
@@ -1149,18 +1261,80 @@ mod tests {
             disconnect_attempts: 1,
             submission_pending: false,
             submission_attempts: 1,
+            ..PersistedGuardState::default()
         };
         let legacy = PersistedGuardState {
             paused_reason: Some("凭据被拒绝".into()),
             disconnect_attempts: 2,
             submission_pending: true,
             submission_attempts: 3,
+            ..PersistedGuardState::default()
         };
         let merged = current.merge_conservative(&legacy);
         assert_eq!(merged.paused_reason.as_deref(), Some("凭据被拒绝"));
-        assert_eq!(merged.disconnect_attempts, 2);
+        assert_eq!(merged.disconnect_attempts, 3);
         assert!(merged.submission_pending);
-        assert_eq!(merged.submission_attempts, 3);
+        assert_eq!(merged.submission_attempts, 4);
+    }
+
+    #[test]
+    fn transient_responses_use_one_submission_each_and_stop_at_cap_after_restart() {
+        let start = Instant::now();
+        let mut policy = RecoveryPolicy::new(&PersistedGuardState::default(), start);
+        let needs_login = obs(
+            WifiState::Ready,
+            false,
+            PortalState::NeedsLogin,
+            ConnectivityKind::HttpOrTlsFailure,
+            None,
+            false,
+        );
+        let transient = LoginOutcome::TransientError("temporary backend failure".into());
+        for attempt in 1..=SUBMISSION_MAX_PER_OUTAGE {
+            let now = start + Duration::from_secs(u64::from(attempt) * 120);
+            assert_eq!(
+                policy.decide(&needs_login, &default_cfg(), now).action,
+                RecoveryAction::Authenticate
+            );
+            policy.commit_pending_submission(now);
+            assert!(policy.record_login_outcome(&transient, now));
+            let mut saved = policy.snapshot_persisted();
+            assert_eq!(saved.submission_attempts, attempt);
+            assert!(!saved.submission_pending);
+            // Backoff persisted by the previous process has already elapsed.
+            saved.auth_not_before_ms = Some(chrono::Utc::now().timestamp_millis() - 1);
+            policy = RecoveryPolicy::new(&saved, now);
+        }
+        let now = start + Duration::from_secs(480);
+        assert_eq!(
+            policy.decide(&needs_login, &default_cfg(), now).action,
+            RecoveryAction::None
+        );
+        assert!(policy.is_paused());
+    }
+
+    #[test]
+    fn explicit_generation_clears_pending_only_and_preserves_disconnect_cooldown() {
+        let now = Instant::now();
+        let saved = PersistedGuardState {
+            submission_pending: true,
+            submission_attempts: 1,
+            disconnect_attempts: 2,
+            disconnect_not_before_ms: Some(wall_deadline(Duration::from_secs(30))),
+            ..PersistedGuardState::default()
+        };
+        let mut policy = RecoveryPolicy::new(&saved, now);
+        let deadline = policy.next_disconnect_at.unwrap();
+        assert!(deadline > now && deadline < now + Duration::from_secs(31));
+        policy.sync_external_unblock(&PersistedGuardState::default());
+        assert!(policy.is_submission_pending());
+        policy.sync_external_unblock(&PersistedGuardState {
+            unblock_generation: 1,
+            ..saved
+        });
+        assert!(!policy.is_submission_pending());
+        assert_eq!(policy.disconnect_attempts, 2);
+        assert_eq!(policy.next_disconnect_at, Some(deadline));
     }
 
     #[test]

@@ -10,8 +10,9 @@ use windows_sys::Win32::System::Console::{
 };
 use zeroize::Zeroize;
 
-use crate::interlock::{self, GuardianLease, ReconnectLeaseOutcome};
+use crate::interlock::{self, GuardianLease, InstallLease, ReconnectLeaseOutcome};
 use crate::net::DirectHttpClient;
+#[cfg(test)]
 use crate::policy::PersistedGuardState;
 use crate::portal::{self, Credentials, PORTAL_ORIGIN};
 use crate::probe::{self, ConnectivityKind};
@@ -51,16 +52,20 @@ pub enum Command {
         #[arg(short = 'n', long, default_value_t = 50)]
         lines: usize,
     },
-    /// 暂停自动恢复（后台服务仍在运行，2 秒内生效）
+    /// 暂停自动恢复（后台服务继续运行）
     Pause,
-    /// 恢复自动自愈（2 秒内生效）
+    /// 恢复自动自愈
     Resume,
     /// 解除安全认证暂停（如改完密码或核实网络后；状态文件损坏时拒绝自动解除）
     Unblock,
     /// 手动触发一次主校园 Wi-Fi 连接/拉回（与后台守护者单写者协调）
     Reconnect,
     /// 从过渡版 AutoNetGuard 保守迁移安全暂停、待决提交与断线额度（需管理员权限）
-    MigrateState,
+    MigrateState {
+        /// 回退：在两边均已禁用并停写时，将安全状态交接回 AutoNetGuard
+        #[arg(long)]
+        to_legacy: bool,
+    },
     /// 安装并启动 Windows 后台服务 Veyrix（需管理员权限）
     Install {
         /// 仅当旧版 AutoNet/AutoNetGuard 服务存在冲突时使用：安装文件但不启动、设为手动启动
@@ -93,7 +98,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Resume => cmd_set_enabled(&store, true),
         Command::Unblock => cmd_unblock(&store),
         Command::Reconnect => cmd_reconnect(&store),
-        Command::MigrateState => cmd_migrate_state(&store),
+        Command::MigrateState { to_legacy } => cmd_migrate_state(&store, to_legacy),
         Command::Install { allow_coexist } => scm::install_service(&store, allow_coexist),
         Command::Uninstall { purge } => scm::uninstall_service(&store, purge),
         Command::Run => service::run_foreground(store),
@@ -132,6 +137,7 @@ fn cmd_wifi() -> Result<()> {
 }
 
 fn cmd_setup(store: &Store) -> Result<()> {
+    let _maintenance = InstallLease::acquire()?;
     let profiles = wifi::list_profiles()?;
     if profiles.is_empty() {
         bail!("未找到任何已保存的 Wi-Fi 配置，请先在 Windows 中连接一次校园 Wi-Fi。");
@@ -141,25 +147,6 @@ fn cmd_setup(store: &Store) -> Result<()> {
     println!("数据目录：{}", store.root().display());
     // 在询问密码之前完成安全目录创建与 ACL 验证，避免凭据写入到未受保护的目录。
     store.prepare_private_storage()?;
-
-    // 若从 AutoNetGuard 迁移且当前尚无守卫状态，保守导入旧版安全状态，绝不因建新目录重置暂停/额度。
-    if store.is_default_production_location() && !store.guard_state_path().exists() {
-        match store.migrate_legacy_guard_state_from(Path::new(LEGACY_AUTONETGUARD_DATA_DIR))? {
-            GuardMigrationOutcome::Migrated(state) => {
-                println!(
-                    "已从 AutoNetGuard 保守继承安全状态（暂停={}，待决={}，提交次数={}，断线次数={}）。",
-                    state.paused_reason.is_some(),
-                    state.submission_pending,
-                    state.submission_attempts,
-                    state.disconnect_attempts
-                );
-            }
-            GuardMigrationOutcome::BlockedFromCorruptLegacy(reason) => {
-                eprintln!("警告：{reason}");
-            }
-            GuardMigrationOutcome::NotNeeded | GuardMigrationOutcome::AlreadyUpToDate => {}
-        }
-    }
 
     println!("\n可用的已保存 Wi-Fi 配置：");
     let mut default_idx = 0usize;
@@ -254,7 +241,9 @@ fn cmd_setup(store: &Store) -> Result<()> {
         wifi_profile: chosen.name.clone(),
         reclaim_other_profiles,
         ignore_profiles,
-        allow_active_disconnect: true,
+        allow_active_disconnect: store
+            .load_config()?
+            .is_some_and(|old| old.allow_active_disconnect),
         keep_awake_on_ac: true,
         portal_origin: PORTAL_ORIGIN.into(),
     };
@@ -265,6 +254,7 @@ fn cmd_setup(store: &Store) -> Result<()> {
     };
     password.zeroize();
 
+    let _state_lock = store.wait_for_guard_state_lock()?;
     store.save_credentials(&creds)?;
     store.save_config(&cfg)?;
 
@@ -311,15 +301,36 @@ fn guard_state_notice_after_setup(store: &Store) -> Option<String> {
     }
 }
 
-fn cmd_migrate_state(store: &Store) -> Result<()> {
-    store.prepare_private_storage()?;
-    if let Some(conflict) = scm::find_legacy_conflict() {
-        eprintln!(
-            "注意：检测到{}仍在运行或设为开机自启；建议先停止旧服务后再迁移最终安全状态。",
-            conflict.summary()
-        );
+fn cmd_migrate_state(store: &Store, to_legacy: bool) -> Result<()> {
+    let _maintenance = InstallLease::acquire()?;
+    let _guardian = interlock::lock_idle_guardian()?;
+    if let Some(conflict) = interlock::legacy_service_conflict() {
+        bail!("请先停止旧版守护并取消自动启动：{conflict}");
     }
-    let outcome = store.migrate_legacy_guard_state_from(Path::new(LEGACY_AUTONETGUARD_DATA_DIR))?;
+    store.prepare_private_storage()?;
+    let _state = store.wait_for_guard_state_lock()?;
+    if !store.is_default_production_location() {
+        bail!("迁移须使用固定 Veyrix 数据目录");
+    }
+    let legacy_root = Path::new(LEGACY_AUTONETGUARD_DATA_DIR);
+    if to_legacy {
+        scm::require_service_disabled(SERVICE_NAME, true)?;
+        scm::require_service_disabled("AutoNetGuard", false)?;
+        if store.install_journal_path().try_exists()? {
+            bail!("安装事务尚未恢复，请先执行 veyrix install");
+        }
+        store.transfer_guard_state_to_legacy(legacy_root)?;
+        println!("已回读确认旧版守卫状态，旧版保留安全暂停。");
+        return Ok(());
+    }
+    if legacy_root
+        .join("private")
+        .join("guard_state.json")
+        .try_exists()?
+    {
+        scm::require_service_disabled("AutoNetGuard", true)?;
+    }
+    let outcome = store.migrate_legacy_guard_state_from(legacy_root)?;
     match outcome {
         GuardMigrationOutcome::NotNeeded => {
             println!(
@@ -608,6 +619,8 @@ fn cmd_logs(store: &Store, lines: usize) -> Result<()> {
 }
 
 fn cmd_set_enabled(store: &Store, enabled: bool) -> Result<()> {
+    let _maintenance = InstallLease::acquire()?;
+    let _state = store.wait_for_guard_state_lock()?;
     let mut cfg = store
         .load_config()?
         .context("尚未配置，请先运行 `veyrix setup`")?;
@@ -624,26 +637,24 @@ fn cmd_set_enabled(store: &Store, enabled: bool) -> Result<()> {
 }
 
 fn cmd_unblock(store: &Store) -> Result<()> {
-    // 状态文件损坏时拒绝自动解除：损坏内容可能正好包含“已暂停”标记。
-    let mut gs = store.load_guard_state().with_context(|| {
-        format!(
-            "守卫状态文件损坏或无法读取（{}）；请人工检查或删除该文件后再解除暂停",
-            store.guard_state_path().display()
-        )
-    })?;
-    if gs.paused_reason.is_none() && !gs.submission_pending {
-        println!("当前未处于认证安全暂停或待决状态，无需解除。");
+    let _maintenance = InstallLease::acquire()?;
+    let _state = store.wait_for_guard_state_lock()?;
+    let mut gs = store
+        .load_guard_state()
+        .context("请先核对并修复守卫状态文件")?;
+    if gs.paused_reason.is_none() && !gs.submission_pending && gs.submission_attempts == 0 {
+        println!("当前没有认证暂停、待决提交或已使用的提交额度。");
         return Ok(());
     }
-    if let Some(reason) = &gs.paused_reason {
-        println!("当前暂停原因：{reason}");
-    }
-    gs = PersistedGuardState {
-        paused_reason: None,
-        disconnect_attempts: gs.disconnect_attempts,
-        submission_pending: false,
-        submission_attempts: 0,
-    };
+    gs.unblock_generation = gs
+        .unblock_generation
+        .checked_add(1)
+        .context("解除代际溢出")?;
+    gs.paused_reason = None;
+    gs.submission_pending = false;
+    gs.submission_in_flight = false;
+    gs.submission_attempts = 0;
+    gs.auth_not_before_ms = None;
     store.save_guard_state(&gs)?;
     store.append_log("INFO", "用户已通过 CLI 解除认证暂停。");
     println!("已解除认证暂停，后台服务将在下一轮检测中重新评估。");
@@ -651,19 +662,34 @@ fn cmd_unblock(store: &Store) -> Result<()> {
 }
 
 fn cmd_reconnect(store: &Store) -> Result<()> {
-    let cfg = store
-        .load_config()?
-        .context("尚未配置，请先运行 `veyrix setup`")?;
+    let _admission = InstallLease::acquire()?;
+    if store.install_journal_path().try_exists()? {
+        bail!("安装事务尚未恢复，请先执行 veyrix install");
+    }
     match GuardianLease::try_acquire_for_reconnect(store)? {
         ReconnectLeaseOutcome::GuardianActive => {
-            store.write_reconnect_request()?;
-            store.append_log("INFO", "管理员通过 CLI 写入手动重连委托请求。");
-            println!(
-                "检测到 Veyrix 守护者正在运行，已将重连请求委托给守护者统一执行（预计 2 秒内生效，避免并发操作 Wi-Fi）。"
-            );
-            Ok(())
+            let _request_lock = store.lock_reconnect_request()?;
+            let request = {
+                let _state = store.wait_for_guard_state_lock()?;
+                store.write_reconnect_request()?
+            };
+            let deadline = std::time::Instant::now() + crate::store::RECONNECT_TIMEOUT;
+            while std::time::Instant::now() < deadline {
+                if let Some((ok, message)) = store.read_reconnect_reply(&request)? {
+                    if !ok {
+                        bail!("{message}");
+                    }
+                    println!("{message}");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            bail!("等待守护者重连回执超时，无法确认是否已执行")
         }
         ReconnectLeaseOutcome::Acquired(_lease) => {
+            let cfg = store
+                .load_config()?
+                .context("尚未配置，请先运行 veyrix setup")?;
             if let Some(conflict) = interlock::legacy_service_conflict() {
                 bail!("检测到旧服务冲突，中止重连：{conflict}");
             }
@@ -712,17 +738,20 @@ fn prompt_secret(prompt: &str) -> Result<String> {
         false
     };
 
-    let mut line = String::new();
-    let read_res = io::stdin().lock().read_line(&mut line);
-
-    if echo_disabled {
-        unsafe {
-            SetConsoleMode(handle, old_mode);
-        }
-        println!();
+    if !echo_disabled {
+        bail!("无法关闭控制台回显，已取消读取密码");
     }
 
-    read_res?;
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let read_res = io::stdin().lock().read_line(&mut line);
+    let restored = unsafe { SetConsoleMode(handle, old_mode) };
+    println!();
+    if restored == 0 {
+        bail!("恢复控制台输入模式失败");
+    }
+    if read_res? == 0 {
+        bail!("未读取到密码输入");
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -750,6 +779,7 @@ mod tests {
             disconnect_attempts: 2,
             submission_pending: true,
             submission_attempts: 2,
+            ..PersistedGuardState::default()
         };
         store.save_guard_state(&paused).unwrap();
 

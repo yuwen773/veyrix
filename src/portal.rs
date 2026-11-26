@@ -27,11 +27,11 @@ pub struct Credentials {
     pub password: String,
 }
 
-/// 只打印用户名，密码永远不进入 Debug 输出（避免日志/崩溃报告泄漏）。
+/// Debug 输出不包含凭据字段值。
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
-            .field("username", &self.username)
+            .field("username", &"***redacted***")
             .field("password", &"***redacted***")
             .finish()
     }
@@ -247,10 +247,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
             }
         }
         Err(e) => {
-            let transport_unreachable = matches!(
-                e,
-                TransportError::Timeout(_) | TransportError::Connect(_) | TransportError::Io(_)
-            );
+            let transport_unreachable = matches!(e, TransportError::TcpUnreachable(_));
             PortalInspection {
                 state: PortalState::Unknown,
                 client_ipv4: None,
@@ -416,20 +413,16 @@ where
         return LoginOutcome::PreconditionNotMet("网关未返回登录所需的 AC/MAC 参数".into());
     }
 
-    // 5.5 写前闸门：凭据发出前必须完成待决状态落盘与旧服务复核；任一失败则零发包中止。
-    if let Err(reason) = before_submit() {
-        return LoginOutcome::PreSubmitAborted(reason);
-    }
-
-    // 6. 构造并发送登录请求（此步骤之后任何丢包/超时都必须归为 SubmissionUnknown）
-    let mut login_url = format!(
-        "https://{PORTAL_HOST}:802/eportal/portal/login?{}",
-        build_login_query(creds, &client_ip, &gateway)
-    );
-    let response = http.get(&login_url, LOGIN_TIMEOUT);
+    // Transport calls the gate after DNS/TCP/TLS and immediately before writing.
+    let mut query = build_login_query(creds, &client_ip, &gateway);
+    let mut login_url = format!("https://{PORTAL_HOST}:802/eportal/portal/login?{query}");
+    query.zeroize();
+    let response = http.submit(&login_url, LOGIN_TIMEOUT, &mut before_submit);
     login_url.zeroize();
 
     match response {
+        Err(TransportError::SubmitAborted(reason)) => LoginOutcome::PreSubmitAborted(reason),
+        Err(TransportError::BeforeSubmit(reason)) => LoginOutcome::TransientError(reason),
         Ok(resp) => {
             if resp.status != 200 {
                 if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
@@ -622,7 +615,7 @@ pub fn build_login_query(
     client_ipv4: &str,
     gateway: &GatewayContext,
 ) -> String {
-    let account = format!("{ACCOUNT_PREFIX}{}", creds.username);
+    let account = zeroize::Zeroizing::new(format!("{ACCOUNT_PREFIX}{}", creds.username));
     let rand_v = rand_4_digits().to_string();
     encode_query(&[
         ("callback", "dr1003"),
@@ -669,7 +662,7 @@ pub fn classify_login_response(json: &Value) -> LoginOutcome {
     .iter()
     .any(|kw| compact.contains(kw))
     {
-        return LoginOutcome::RejectedBinding(compact);
+        return LoginOutcome::RejectedBinding("门户拒绝当前 VLAN、MAC 或接入设备绑定".into());
     }
 
     if [
@@ -700,14 +693,10 @@ pub fn classify_login_response(json: &Value) -> LoginOutcome {
         .iter()
         .any(|kw| message.trim() == *kw)
     {
-        return LoginOutcome::TransientError(message.trim().to_string());
+        return LoginOutcome::TransientError("门户报告认证后台暂时不可用".into());
     }
 
-    LoginOutcome::TransientError(if message.trim().is_empty() {
-        "门户拒绝登录（无详细原因）".into()
-    } else {
-        format!("门户返回拒绝（{}）", message.trim())
-    })
+    LoginOutcome::TransientError("门户返回未识别的拒绝原因".into())
 }
 
 pub fn parse_jsonp(content: &str) -> Result<Value, String> {
@@ -892,7 +881,7 @@ mod tests {
         };
         let rendered = format!("{creds:?}");
         assert!(!rendered.contains("s3cr3t-password!"));
-        assert!(rendered.contains("20230001"));
+        assert!(!rendered.contains("20230001"));
         assert!(rendered.contains("redacted"));
     }
 
@@ -912,6 +901,19 @@ mod tests {
             classify_login_response(&serde_json::json!({"result":0,"msg":"LDAP timeout"})),
             LoginOutcome::TransientError(_)
         ));
+    }
+
+    #[test]
+    fn portal_classification_excludes_response_details_from_persisted_summary() {
+        for message in [
+            "只能绑定指定的vlan设备 fixture-user fixture-password",
+            "generic response fixture-user fixture-password",
+        ] {
+            let classified =
+                classify_login_response(&serde_json::json!({"result": "0", "msg": message}));
+            assert!(!classified.summary().contains("fixture-user"));
+            assert!(!classified.summary().contains("fixture-password"));
+        }
     }
 
     #[test]

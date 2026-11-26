@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::os::windows::io::AsRawSocket;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use encoding_rs::Encoding;
@@ -11,6 +12,7 @@ use schannel::tls_stream::{Builder as TlsBuilder, HandshakeError, TlsStream};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use url::Url;
 use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};
+use zeroize::Zeroizing;
 
 use crate::wifi::WifiLink;
 
@@ -19,10 +21,10 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(450);
 const UDP_DNS_BLOCK_BACKOFF: Duration = Duration::from_secs(30);
-/// 跨厂商公共 DoH IPv4 端点（均通过 SChannel IP-SAN 证书校验，绝不关闭 TLS 校验）。
+/// 跨厂商公共 DoH IPv4 端点（均由 SChannel 验证指定服务身份，绝不关闭 TLS 校验）。
 pub const DOH_SERVER_IPS: [Ipv4Addr; 2] = [
-    Ipv4Addr::new(223, 5, 5, 5),  // AliDNS
-    Ipv4Addr::new(1, 12, 12, 12), // DNSPod
+    Ipv4Addr::new(223, 5, 5, 5), // AliDNS
+    Ipv4Addr::new(1, 1, 1, 1),   // Cloudflare
 ];
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,9 @@ pub enum TransportError {
     Timeout(String),
     Tls(String),
     Connect(String),
+    TcpUnreachable(String),
+    BeforeSubmit(String),
+    SubmitAborted(String),
     Io(String),
     InvalidResponse(String),
 }
@@ -69,6 +74,8 @@ impl std::fmt::Display for TransportError {
             Self::Dns(m) => write!(f, "DNS 解析失败：{m}"),
             Self::Timeout(m) => write!(f, "请求超时：{m}"),
             Self::Tls(m) => write!(f, "TLS 校验失败：{m}"),
+            Self::BeforeSubmit(m) | Self::SubmitAborted(m) => write!(f, "{m}"),
+            Self::TcpUnreachable(m) => write!(f, "TCP 目的地不可达：{m}"),
             Self::Connect(m) => write!(f, "TCP 连接失败：{m}"),
             Self::Io(m) => write!(f, "网络 I/O 失败：{m}"),
             Self::InvalidResponse(m) => write!(f, "HTTP 响应格式无效：{m}"),
@@ -80,6 +87,24 @@ impl std::error::Error for TransportError {}
 
 pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError>;
+    #[cfg(not(test))]
+    fn submit(
+        &self,
+        url: &str,
+        timeout: Duration,
+        before_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<HttpResponse, TransportError>;
+
+    #[cfg(test)]
+    fn submit(
+        &self,
+        url: &str,
+        timeout: Duration,
+        before_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<HttpResponse, TransportError> {
+        before_write().map_err(TransportError::SubmitAborted)?;
+        self.get(url, timeout)
+    }
 }
 
 /// 强制绑定到目标 Wi-Fi 网卡的 HTTP/HTTPS 客户端（绕过 Mihomo/TUN 与系统代理）。
@@ -111,7 +136,7 @@ impl DnsBackoff {
 pub(crate) trait DnsBackends {
     fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration)
     -> Result<Vec<Ipv4Addr>, String>;
-    fn system(&self, host: &str) -> Option<Vec<Ipv4Addr>>;
+    fn system(&self, host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>>;
     fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError>;
 }
 
@@ -134,7 +159,14 @@ pub(crate) fn resolve_with_tiers(
     let mut last_err = String::from("无可用 DNS 响应");
     let mut udp_attempted = false;
 
-    if !skip_udp && !udp_servers.is_empty() {
+    let local_only = host
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .ends_with(".csust.edu.cn")
+        || host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("csust.edu.cn");
+    if (local_only || !skip_udp) && !udp_servers.is_empty() {
         for &dns in udp_servers.iter().take(2) {
             let Ok(remaining) = remaining_until(deadline) else {
                 break;
@@ -142,7 +174,7 @@ pub(crate) fn resolve_with_tiers(
             udp_attempted = true;
             let query_timeout = remaining.min(DNS_QUERY_TIMEOUT);
             match backends.udp(host, dns, query_timeout) {
-                Ok(addrs) if !addrs.is_empty() => {
+                Ok(addrs) if !addrs.is_empty() && Instant::now() < deadline => {
                     return TierOutcome {
                         result: Ok(addrs),
                         udp_failed: false,
@@ -154,16 +186,22 @@ pub(crate) fn resolve_with_tiers(
         }
     }
 
-    if let Some(addrs) = backends.system(host) {
+    if !local_only
+        && let Ok(remaining) = remaining_until(deadline)
+        && let Some(addrs) = backends.system(host, (remaining / 2).min(DNS_QUERY_TIMEOUT))
+        && Instant::now() < deadline
+    {
         return TierOutcome {
             result: Ok(addrs),
             udp_failed: udp_attempted,
         };
     }
 
-    if let Ok(remaining) = remaining_until(deadline)
+    if !local_only
+        && let Ok(remaining) = remaining_until(deadline)
         && let Ok(doh_addrs) = backends.doh(host, remaining.min(Duration::from_secs(1)))
         && !doh_addrs.is_empty()
+        && Instant::now() < deadline
     {
         return TierOutcome {
             result: Ok(doh_addrs),
@@ -176,7 +214,7 @@ pub(crate) fn resolve_with_tiers(
     }
     TierOutcome {
         result: Err(TransportError::Dns(last_err)),
-        udp_failed: udp_attempted,
+        udp_failed: udp_attempted && !local_only,
     }
 }
 
@@ -190,8 +228,8 @@ impl DnsBackends for DirectHttpClient {
         self.query_dns_server(host, server, timeout)
     }
 
-    fn system(&self, host: &str) -> Option<Vec<Ipv4Addr>> {
-        resolve_system_real_ipv4(host)
+    fn system(&self, host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>> {
+        system_dns_with_budget(host, budget)
     }
 
     fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError> {
@@ -276,25 +314,14 @@ impl DirectHttpClient {
         deadline: Instant,
     ) -> Result<Vec<Ipv4Addr>, TransportError> {
         let tcp = self.connect_tcp(&[doh_ip], 443, deadline)?;
-        let remaining = remaining_until(deadline)?;
-        tcp.set_read_timeout(Some(remaining))
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        tcp.set_write_timeout(Some(remaining))
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-
         let ip_str = doh_ip.to_string();
-        let cred = SchannelCred::builder()
-            .acquire(Direction::Outbound)
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
-        let mut tls = TlsBuilder::new()
-            .domain(&ip_str)
-            .connect(cred, tcp)
-            .map_err(|_| TransportError::Tls(format!("DoH({ip_str}) TLS 握手失败")))?;
-
-        let encoded_host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
-        let req = format!(
-            "GET /resolve?name={encoded_host}&type=1 HTTP/1.1\r\nHost: {ip_str}\r\nAccept: application/dns-json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-        );
+        let (host_header, path) = if doh_ip == DOH_SERVER_IPS[1] {
+            ("cloudflare-dns.com", "/dns-query")
+        } else {
+            (ip_str.as_str(), "/resolve")
+        };
+        let mut tls = connect_tls(tcp, host_header, deadline)?;
+        let req = doh_request(host_header, path, host);
         let resp = send_and_read_http(&mut tls, req.as_bytes(), deadline)?;
         if resp.status != 200 {
             return Err(TransportError::Dns(format!(
@@ -311,12 +338,11 @@ impl DirectHttpClient {
         dns_server: Ipv4Addr,
         timeout: Duration,
     ) -> Result<Vec<Ipv4Addr>, String> {
+        let deadline = Instant::now() + timeout;
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| e.to_string())?;
         pin_socket_v4(&sock, self.if_index, self.local_ip).map_err(|e| e.to_string())?;
         let udp: UdpSocket = sock.into();
-        udp.set_read_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
         udp.set_write_timeout(Some(timeout))
             .map_err(|e| e.to_string())?;
         udp.connect(SocketAddr::V4(SocketAddrV4::new(dns_server, 53)))
@@ -326,8 +352,12 @@ impl DirectHttpClient {
         let query = build_dns_a_query(host, tx_id)?;
         udp.send(&query).map_err(|e| e.to_string())?;
 
+        let remaining = remaining_until(deadline).map_err(|e| e.to_string())?;
+        udp.set_read_timeout(Some(remaining))
+            .map_err(|e| e.to_string())?;
         let mut buf = [0u8; 4096];
         let n = udp.recv(&mut buf).map_err(|e| e.to_string())?;
+        remaining_until(deadline).map_err(|e| e.to_string())?;
         parse_dns_a_response(&buf[..n], tx_id, host)
     }
 
@@ -338,6 +368,7 @@ impl DirectHttpClient {
         deadline: Instant,
     ) -> Result<TcpStream, TransportError> {
         let mut last_err = None;
+        let mut all_unreachable = true;
         for &ip in addrs {
             let remaining = remaining_until(deadline)?;
             let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
@@ -352,12 +383,14 @@ impl DirectHttpClient {
                     return Ok(stream);
                 }
                 Err(e) => {
+                    all_unreachable &= e.kind() == io::ErrorKind::TimedOut
+                        || matches!(e.raw_os_error(), Some(10051 | 10060 | 10065));
                     last_err = Some(e);
                 }
             }
         }
         match last_err {
-            Some(e) if is_timeout_io(&e) => Err(TransportError::Timeout(e.to_string())),
+            Some(e) if all_unreachable => Err(TransportError::TcpUnreachable(e.to_string())),
             Some(e) => Err(TransportError::Connect(e.to_string())),
             None => Err(TransportError::Connect("没有可连接的 IPv4 地址".into())),
         }
@@ -365,14 +398,47 @@ impl DirectHttpClient {
 }
 
 impl HttpTransport for DirectHttpClient {
-    fn get(&self, raw_url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+    fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+        self.request(url, timeout, &mut || Ok(()))
+    }
+
+    fn submit(
+        &self,
+        url: &str,
+        timeout: Duration,
+        before_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut submitted = false;
+        let result = self.request(url, timeout, &mut || {
+            before_write()?;
+            submitted = true;
+            Ok(())
+        });
+        match result {
+            Err(e) if !submitted && !matches!(e, TransportError::SubmitAborted(_)) => {
+                Err(TransportError::BeforeSubmit(e.to_string()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl DirectHttpClient {
+    fn request(
+        &self,
+        raw_url: &str,
+        timeout: Duration,
+        before_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<HttpResponse, TransportError> {
         let deadline = Instant::now() + timeout;
-        let parsed = Url::parse(raw_url).map_err(|e| TransportError::InvalidUrl(e.to_string()))?;
+        // Callers supply an encoded query. Keep it out of Url's unzeroized allocation.
+        let (base_url, query) = raw_url
+            .split_once('?')
+            .map_or((raw_url, None), |(base, q)| (base, Some(q)));
+        let parsed = Url::parse(base_url).map_err(|e| TransportError::InvalidUrl(e.to_string()))?;
         let scheme = parsed.scheme();
         if scheme != "http" && scheme != "https" {
-            return Err(TransportError::InvalidUrl(format!(
-                "不支持的协议：{scheme}"
-            )));
+            return Err(TransportError::InvalidUrl("不支持的协议".into()));
         }
         let host = parsed
             .host_str()
@@ -380,54 +446,95 @@ impl HttpTransport for DirectHttpClient {
         let port = parsed
             .port_or_known_default()
             .ok_or_else(|| TransportError::InvalidUrl("缺少端口".into()))?;
-        let host_header = match (scheme, parsed.port()) {
-            ("http", Some(80)) | ("https", Some(443)) | (_, None) => host.to_string(),
-            (_, Some(p)) => format!("{host}:{p}"),
-        };
-        let mut target = parsed.path().to_string();
-        if target.is_empty() {
-            target.push('/');
-        }
-        if let Some(q) = parsed.query() {
-            target.push('?');
-            target.push_str(q);
+        let host_header = parsed
+            .port()
+            .map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));
+        let raw_query = query.unwrap_or_default();
+        if raw_query
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'#')
+        {
+            return Err(TransportError::InvalidUrl("请求查询参数未编码".into()));
         }
 
         let addrs = self.resolve_host(host, deadline)?;
         let tcp = self.connect_tcp(&addrs, port, deadline)?;
-        let remaining = remaining_until(deadline)?;
-        tcp.set_read_timeout(Some(remaining))
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        tcp.set_write_timeout(Some(remaining))
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-
-        let request = format!(
-            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Veyrix/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-        );
-
-        if scheme == "https" {
-            let cred = SchannelCred::builder()
-                .acquire(Direction::Outbound)
-                .map_err(|e| TransportError::Tls(e.to_string()))?;
-            let mut tls: TlsStream<TcpStream> =
-                match TlsBuilder::new().domain(host).connect(cred, tcp) {
-                    Ok(s) => s,
-                    Err(HandshakeError::Failure(e)) => {
-                        if is_timeout_io(&e) {
-                            return Err(TransportError::Timeout(e.to_string()));
-                        }
-                        return Err(TransportError::Tls(e.to_string()));
-                    }
-                    Err(HandshakeError::Interrupted(_)) => {
-                        return Err(TransportError::Tls("TLS 握手意外中断".into()));
-                    }
-                };
-            send_and_read_http(&mut tls, request.as_bytes(), deadline)
+        let mut stream: Box<dyn HttpStream> = if scheme == "https" {
+            Box::new(connect_tls(tcp, host, deadline)?)
         } else {
-            let mut stream = tcp;
-            send_and_read_http(&mut stream, request.as_bytes(), deadline)
-        }
+            Box::new(DeadlineStream { tcp, deadline })
+        };
+        let path = parsed.path();
+        let query_separator = if query.is_some() { "?" } else { "" };
+        let request = Zeroizing::new(format!(
+            "GET {path}{query_separator}{raw_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Veyrix/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        ));
+        remaining_until(deadline)?;
+        before_write().map_err(TransportError::SubmitAborted)?;
+        send_and_read_http(&mut stream, request.as_bytes(), deadline)
     }
+}
+
+trait HttpStream: Read + Write {}
+impl<T: Read + Write> HttpStream for T {}
+
+struct DeadlineStream {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        remaining_until(self.deadline)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "I/O deadline elapsed"))
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp
+            .set_read_timeout(Some(self.remaining()?.max(Duration::from_millis(1))))?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp
+            .set_write_timeout(Some(self.remaining()?.max(Duration::from_millis(1))))?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.remaining()?;
+        self.tcp.flush()
+    }
+}
+
+fn connect_tls(
+    tcp: TcpStream,
+    host: &str,
+    deadline: Instant,
+) -> Result<TlsStream<DeadlineStream>, TransportError> {
+    let cred = SchannelCred::builder()
+        .acquire(Direction::Outbound)
+        .map_err(|e| TransportError::Tls(e.to_string()))?;
+    let tls = TlsBuilder::new()
+        .domain(host)
+        .connect(cred, DeadlineStream { tcp, deadline })
+        .map_err(|err| match err {
+            HandshakeError::Failure(e) => TransportError::Tls(e.to_string()),
+            HandshakeError::Interrupted(_) => TransportError::Tls("TLS 握手意外中断".into()),
+        })?;
+    remaining_until(deadline)?;
+    Ok(tls)
+}
+
+fn doh_request(host_header: &str, path: &str, host: &str) -> String {
+    let encoded_host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
+    format!(
+        "GET {path}?name={encoded_host}&type=1 HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    )
 }
 
 /// 在总时间预算内依次尝试多个 DoH 服务器，任一返回非空有效 IPv4 即成功。
@@ -445,16 +552,13 @@ where
             break;
         };
         let left_count = (servers.len() - idx) as u32;
-        let per_server_budget = if left_count > 1 {
-            (remaining / left_count)
-                .max(Duration::from_millis(250))
-                .min(remaining)
-        } else {
-            remaining
-        };
-        let step_deadline = Instant::now() + per_server_budget;
+        let share = remaining / left_count;
+        let step_deadline = deadline - (remaining - share);
         match query_one(server, step_deadline) {
-            Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+            Ok(addrs) if !addrs.is_empty() && Instant::now() < step_deadline => return Ok(addrs),
+            Ok(_) if Instant::now() >= step_deadline => {
+                last_err = TransportError::Dns(format!("DoH({server}) 超出时间预算"));
+            }
             Ok(_) => last_err = TransportError::Dns(format!("DoH({server}) 返回空地址列表")),
             Err(err) => last_err = TransportError::Dns(format!("DoH({server}): {err}")),
         }
@@ -526,6 +630,7 @@ fn send_and_read_http<S: Read + Write>(
         read_until_eof(stream, initial_body, deadline)?
     };
 
+    remaining_until(deadline)?;
     Ok(HttpResponse {
         status,
         headers,
@@ -760,6 +865,34 @@ pub fn is_usable_resolved_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
         && !ip.is_broadcast()
         && !ip.is_multicast()
+}
+
+// Winsock's synchronous system resolver has no caller deadline. Bound the
+// wait and the total number of system lookups still outstanding after timeout.
+fn system_dns_with_budget(host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>> {
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    let deadline = Instant::now() + budget;
+    IN_FLIGHT
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 4).then_some(n + 1)
+        })
+        .ok()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let host = host.to_owned();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let result = resolve_system_real_ipv4(&host);
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        return None;
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
 }
 
 fn resolve_system_real_ipv4(host: &str) -> Option<Vec<Ipv4Addr>> {
@@ -1111,7 +1244,7 @@ mod tests {
             self.udp.clone()
         }
 
-        fn system(&self, _host: &str) -> Option<Vec<Ipv4Addr>> {
+        fn system(&self, _host: &str, _budget: Duration) -> Option<Vec<Ipv4Addr>> {
             self.system_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.system.clone()
@@ -1160,7 +1293,7 @@ mod tests {
         );
         let out = resolve_with_tiers(
             &fake,
-            "login.csust.edu.cn",
+            "example.org",
             tier_deadline(),
             false,
             &[Ipv4Addr::new(192, 168, 1, 1)],
@@ -1245,6 +1378,53 @@ mod tests {
         );
         assert_eq!(res.unwrap(), vec![Ipv4Addr::new(183, 2, 172, 177)]);
         assert_eq!(tried, DOH_SERVER_IPS.to_vec());
+    }
+
+    #[test]
+    fn campus_lookup_uses_wifi_dns_even_during_public_backoff() {
+        let backend = FakeDns::new(
+            Err("campus DNS unavailable".into()),
+            Some(vec![Ipv4Addr::new(10, 0, 0, 4)]),
+            Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
+        );
+        let nameserver = Ipv4Addr::new(192, 168, 1, 1);
+        let outcome = resolve_with_tiers(
+            &backend,
+            "LOGIN.CSUST.EDU.CN.",
+            Instant::now() + Duration::from_secs(1),
+            true,
+            &[nameserver],
+        );
+        assert!(matches!(outcome.result, Err(TransportError::Dns(_))));
+        assert!(
+            !outcome.udp_failed,
+            "campus failure cannot update public backoff"
+        );
+        assert_eq!(backend.calls(), (1, 0, 0));
+    }
+
+    #[test]
+    fn doh_discards_late_primary_success_and_reserves_secondary_time() {
+        let stop = Instant::now() + Duration::from_millis(250);
+        let address = Ipv4Addr::new(203, 0, 113, 2);
+        let result = resolve_doh_with_servers(&DOH_SERVER_IPS, stop, |ip, step_stop| {
+            if ip == DOH_SERVER_IPS[0] {
+                assert!(step_stop < stop);
+                std::thread::sleep(
+                    step_stop.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+                Ok(vec![Ipv4Addr::new(203, 0, 113, 1)])
+            } else {
+                assert_eq!(step_stop, stop);
+                Ok(vec![address])
+            }
+        });
+        assert_eq!(result.unwrap(), vec![address]);
+        assert!(
+            doh_request("cloudflare-dns.com", "/dns-query", "example.org").starts_with(
+                "GET /dns-query?name=example.org&type=1 HTTP/1.1\r\nHost: cloudflare-dns.com\r\n"
+            )
+        );
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -13,15 +12,13 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::interlock::{self, GuardianLease};
+use crate::interlock::{self, GuardianLease, InstallLease};
 use crate::net::{DirectHttpClient, HttpTransport};
 use crate::policy::{Observation, RecoveryAction, RecoveryPolicy};
 use crate::portal::{self, LoginOutcome, PortalState};
 use crate::power::PowerGuard;
 use crate::probe::{self, ConnectivityKind};
-use crate::store::{
-    GuardMigrationOutcome, LEGACY_AUTONETGUARD_DATA_DIR, LOG_PRUNE_INTERVAL, StatusSnapshot, Store,
-};
+use crate::store::{LOG_PRUNE_INTERVAL, StatusSnapshot, Store};
 use crate::wifi::{NativeWifi, WifiActionResult, WifiBackend, WifiLink, WifiState};
 
 pub const SERVICE_NAME: &str = "Veyrix";
@@ -36,21 +33,15 @@ pub fn run_windows_service() -> Result<()> {
     Ok(())
 }
 
-fn windows_service_entry(_args: Vec<OsString>) {
+fn windows_service_entry(args: Vec<OsString>) {
     let store = Store::default_location();
-    if let Err(err) = run_service_lifecycle(&store) {
+    let ticket = args.get(1).and_then(|arg| arg.to_str());
+    if let Err(err) = run_service_lifecycle(&store, ticket) {
         store.append_log("ERROR", &format!("Veyrix Windows 服务异常退出：{err:#}"));
     }
 }
 
-fn run_service_lifecycle(store: &Store) -> Result<()> {
-    // 互斥闸门：持有机器级命名互斥量 + 目录独占锁期间才能操作 Wi-Fi；与前台 run 或旧服务并发时拒绝启动。
-    let lease = GuardianLease::acquire(store, "Veyrix Windows 服务")?;
-    store.append_log(
-        "INFO",
-        &format!("已取得守护者独占锁：{}", lease.path().display()),
-    );
-
+fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
     let status_handle =
@@ -63,26 +54,66 @@ fn run_service_lifecycle(store: &Store) -> Result<()> {
             _ => ServiceControlHandlerResult::NotImplemented,
         })?;
 
-    status_handle.set_service_status(ServiceStatus {
+    let status = |state, code| ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
+        current_state: state,
+        controls_accepted: if state == ServiceState::Running {
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+        } else {
+            ServiceControlAccept::empty()
+        },
+        exit_code: ServiceExitCode::Win32(code),
+        checkpoint: if state == ServiceState::StartPending {
+            1
+        } else {
+            0
+        },
+        wait_hint: if state == ServiceState::StartPending {
+            Duration::from_secs(20)
+        } else {
+            Duration::ZERO
+        },
         process_id: None,
-    })?;
-
+    };
+    status_handle.set_service_status(status(ServiceState::StartPending, 0))?;
+    let start = (|| -> Result<_> {
+        let (admission, handoff) = InstallLease::admit_service(ticket)?;
+        if admission.is_some() && store.install_journal_path().try_exists()? {
+            anyhow::bail!("安装事务尚未恢复，请先执行 veyrix install");
+        }
+        let guardian = if handoff {
+            GuardianLease::accept_installer_handoff(store)?
+        } else {
+            GuardianLease::acquire(store, "Veyrix Windows 服务")?
+        };
+        let engine = MonitorEngine::new(store.clone(), Box::new(NativeWifi))?;
+        let (session, consumer) = store.register_reconnect_consumer()?;
+        Ok((guardian, engine, session, consumer))
+    })();
+    let (_guardian, mut engine, session, _consumer) = match start {
+        Ok(ready) => ready,
+        Err(err) => {
+            let _ = status_handle.set_service_status(status(ServiceState::Stopped, 1064));
+            return Err(err);
+        }
+    };
+    engine.reconnect_session = Some(session);
+    status_handle.set_service_status(status(ServiceState::Running, 0))?;
     store.prune_old_logs();
-    store.append_log("INFO", "Veyrix 后台服务已启动。");
+    store.append_log("INFO", "Veyrix 后台服务已就绪。");
 
-    let mut engine = MonitorEngine::new(store.clone(), Box::new(NativeWifi));
     let mut power = PowerGuard::new();
     let mut last_prune = Instant::now();
 
     loop {
         let tick_start = Instant::now();
-        let keep_awake = engine.tick(Instant::now());
+        // An installer-authorized service can report ready before the durable
+        // transaction commits. No recovery actions run while its journal exists.
+        let keep_awake = if matches!(store.install_journal_path().try_exists(), Ok(false)) {
+            engine.tick(Instant::now())
+        } else {
+            false
+        };
         power.update(keep_awake);
         if last_prune.elapsed() >= LOG_PRUNE_INTERVAL {
             store.prune_old_logs();
@@ -101,22 +132,26 @@ fn run_service_lifecycle(store: &Store) -> Result<()> {
     power.update(false);
     store.append_log("INFO", "Veyrix 后台服务正在停止。");
 
-    let _ = status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    });
+    drop(_consumer);
+    drop(_guardian);
+    let _ = status_handle.set_service_status(status(ServiceState::Stopped, 0));
 
     Ok(())
 }
 
 /// 前台运行模式（用于本地直接观察输出或无服务调试；按 Ctrl+C 退出）。
 pub fn run_foreground(store: Store) -> Result<()> {
-    let lease = GuardianLease::acquire(&store, "Veyrix 前台守护")?;
+    let (lease, mut engine, _consumer) = {
+        let _admission = InstallLease::acquire()?;
+        if store.install_journal_path().try_exists()? {
+            anyhow::bail!("安装事务尚未恢复，请先执行 veyrix install");
+        }
+        let lease = GuardianLease::acquire(&store, "Veyrix 前台守护")?;
+        let mut engine = MonitorEngine::new(store.clone(), Box::new(NativeWifi))?;
+        let (session, consumer) = store.register_reconnect_consumer()?;
+        engine.reconnect_session = Some(session);
+        (lease, engine, consumer)
+    };
     let stop = Arc::new(AtomicBool::new(false));
     println!(
         "Veyrix 前台守护已启动（按 Ctrl+C 停止），数据目录：{}",
@@ -126,7 +161,6 @@ pub fn run_foreground(store: Store) -> Result<()> {
     store.prune_old_logs();
     store.append_log("INFO", "Veyrix 前台运行模式已启动。");
 
-    let mut engine = MonitorEngine::new(store.clone(), Box::new(NativeWifi));
     let mut power = PowerGuard::new();
     let mut last_printed = String::new();
     let mut last_prune = Instant::now();
@@ -176,64 +210,30 @@ pub struct MonitorEngine {
     last_legacy_check: Option<Instant>,
     legacy_conflict_reason: Option<String>,
     last_persist_retry: Option<Instant>,
+    reconnect_session: Option<String>,
 }
 
 impl MonitorEngine {
-    pub fn new(store: Store, wifi: Box<dyn WifiBackend>) -> Self {
-        // 生产默认目录下若首次启动尚未生成 guard_state.json，保守迁移 AutoNetGuard 的安全状态，
-        // 绝不因品牌更名或新建目录而重置暂停/待决/预算。
-        if store.is_default_production_location() && !store.guard_state_path().exists() {
-            match store.migrate_legacy_guard_state_from(Path::new(LEGACY_AUTONETGUARD_DATA_DIR)) {
-                Ok(GuardMigrationOutcome::Migrated(state)) => {
-                    store.append_log(
-                        "INFO",
-                        &format!(
-                            "启动时已从 AutoNetGuard 保守迁移安全状态（暂停={}，待决={}，提交次数={}，断线次数={}）。",
-                            state.paused_reason.is_some(),
-                            state.submission_pending,
-                            state.submission_attempts,
-                            state.disconnect_attempts
-                        ),
-                    );
-                }
-                Ok(GuardMigrationOutcome::BlockedFromCorruptLegacy(reason)) => {
-                    store.append_log("ERROR", &reason);
-                }
-                Ok(GuardMigrationOutcome::NotNeeded | GuardMigrationOutcome::AlreadyUpToDate) => {}
-                Err(err) => {
-                    store.append_log(
-                        "ERROR",
-                        &format!("迁移旧版安全状态失败，按失败关闭安全暂停：{err:#}"),
-                    );
-                    let mut policy = RecoveryPolicy::new(
-                        &crate::policy::PersistedGuardState::blocked(format!(
-                            "迁移旧版 AutoNetGuard 安全状态失败：{err}"
-                        )),
-                        Instant::now(),
-                    );
-                    policy.pause_with_reason(format!("迁移旧版 AutoNetGuard 安全状态失败：{err}"));
-                    return Self::with_components(
-                        store,
-                        wifi,
-                        policy,
-                        Box::new(interlock::legacy_service_conflict),
-                    );
-                }
-            }
-        }
-
-        // 状态文件损坏时失败关闭：丢失暂停标记可能导致重复发送凭据。
-        let persisted = store.load_guard_state_or_block();
-        if let Some(reason) = &persisted.paused_reason {
-            store.append_log("ERROR", reason);
+    pub fn new(store: Store, wifi: Box<dyn WifiBackend>) -> Result<Self> {
+        let _state = store.lock_guard_state()?;
+        store.load_config()?;
+        store.load_credentials()?;
+        let persisted = store.initialize_guard_state()?;
+        if store.is_default_production_location()
+            && !persisted.legacy_imported
+            && Store::at(crate::store::LEGACY_AUTONETGUARD_DATA_DIR)
+                .guard_state_path()
+                .try_exists()?
+        {
+            anyhow::bail!("检测到尚未导入的旧版状态，请先在两边停写后执行 veyrix migrate-state");
         }
         let policy = RecoveryPolicy::new(&persisted, Instant::now());
-        Self::with_components(
+        Ok(Self::with_components(
             store,
             wifi,
             policy,
             Box::new(interlock::legacy_service_conflict),
-        )
+        ))
     }
 
     fn with_components(
@@ -258,6 +258,7 @@ impl MonitorEngine {
             last_legacy_check: None,
             legacy_conflict_reason: None,
             last_persist_retry: None,
+            reconnect_session: None,
         }
     }
 
@@ -267,6 +268,13 @@ impl MonitorEngine {
 
     /// 执行一轮监测与自愈，返回是否需要保持交流电不休眠。
     pub fn tick(&mut self, now: Instant) -> bool {
+        let _state_lock = match self.store.lock_guard_state() {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.log_if_changed("WARN", &format!("守卫状态事务暂不可用：{err:#}"));
+                return false;
+            }
+        };
         let cfg = match self.store.load_config() {
             Ok(Some(c)) => c,
             Ok(None) => {
@@ -320,26 +328,16 @@ impl MonitorEngine {
             return cfg.enabled && cfg.keep_awake_on_ac;
         }
 
-        // 支持外部管理员命令 `veyrix unblock` 解除安全暂停（本地持久化失败安全暂停不在此解除）。
-        if let Ok(ext) = self.store.load_guard_state() {
-            self.policy.sync_external_unblock(&ext);
+        match self.store.read_guard_state() {
+            Ok(Some(ext)) => self.policy.sync_external_unblock(&ext),
+            #[cfg(test)]
+            Ok(None) if self.store.load_guard_state().is_ok() => {}
+            _ => {
+                self.policy.pause_with_reason("守卫状态文件缺失或无法验证");
+                self.log_if_changed("ERROR", "守卫状态文件缺失或无法验证");
+                return cfg.enabled && cfg.keep_awake_on_ac;
+            }
         }
-
-        // 单写者协调：消费管理员 `veyrix reconnect` 写入的受限重连请求。
-        let manual_reconnect = match self.store.take_reconnect_request() {
-            Ok(true) => {
-                self.policy.reset_wifi_cooldown();
-                self.store
-                    .append_log("INFO", "已收到管理员手动重连委托，由守护者统一执行。");
-                true
-            }
-            Ok(false) => false,
-            Err(err) => {
-                self.store
-                    .append_log("WARN", &format!("读取手动重连委托失败：{err:#}"));
-                false
-            }
-        };
 
         let creds = match self.store.load_credentials() {
             Ok(c) => c,
@@ -379,6 +377,48 @@ impl MonitorEngine {
         let mut direct_online = false;
         let mut connectivity = ConnectivityKind::TransportUnreachable;
         let mut ip_liveness_reachable = None;
+        if let Some(session) = &self.reconnect_session {
+            match self.store.take_reconnect_request(session) {
+                Ok(Some(request)) => {
+                    let (ok, message) =
+                        if let Some(reason) = self.check_legacy_conflict_now(Instant::now()) {
+                            (false, format!("重连被旧版冲突阻止：{reason}"))
+                        } else {
+                            match self
+                                .wifi
+                                .connect(&cfg.interface_id, &cfg.wifi_profile, true)
+                            {
+                                Ok(WifiActionResult::Issued) => {
+                                    self.policy.record_wifi_attempt(Instant::now());
+                                    (
+                                        true,
+                                        format!("已请求连接主校园 Wi-Fi：{}", cfg.wifi_profile),
+                                    )
+                                }
+                                Ok(WifiActionResult::Skipped(why)) => {
+                                    (false, format!("已跳过重连：{why}"))
+                                }
+                                Ok(WifiActionResult::Failed(code)) => {
+                                    (false, format!("重连调用失败，Win32 错误码 {code}"))
+                                }
+                                Err(err) => (false, format!("重连调用失败：{err:#}")),
+                            }
+                        };
+                    self.store
+                        .append_log(if ok { "INFO" } else { "WARN" }, &message);
+                    if let Err(err) = self.store.reply_to_reconnect(&request, ok, &message) {
+                        self.store
+                            .append_log("ERROR", &format!("写入重连回执失败：{err:#}"));
+                    }
+                    return cfg.enabled && cfg.keep_awake_on_ac;
+                }
+                Ok(None) => {}
+                Err(err) => self
+                    .store
+                    .append_log("WARN", &format!("读取重连委托失败：{err:#}")),
+            }
+        }
+
         let mut portal_state = PortalState::Unknown;
         let mut portal_transport_unreachable = false;
 
@@ -412,18 +452,7 @@ impl MonitorEngine {
             portal_transport_unreachable,
         };
         let policy_cfg = cfg.to_policy_settings(creds.is_some());
-        let mut decision = self.policy.decide(&obs, &policy_cfg, now);
-
-        // 若管理员显式请求了 reconnect 且当前尚未触发其他 Wi-Fi 动作，由守护者统一发出一次强制连接/拉回。
-        if manual_reconnect && matches!(decision.action, RecoveryAction::None) {
-            decision.action = match &link.state {
-                WifiState::OtherProfile(other) => RecoveryAction::ReclaimPrimaryWifi {
-                    from_profile: other.clone(),
-                },
-                _ => RecoveryAction::ConnectPrimaryWifi,
-            };
-            decision.reason = "响应管理员手动重连委托".into();
-        }
+        let decision = self.policy.decide(&obs, &policy_cfg, now);
 
         if let Some(secs) = decision.recovered_after_secs {
             self.last_recovery_seconds = Some(secs);
@@ -458,7 +487,7 @@ impl MonitorEngine {
                 self.policy.record_wifi_attempt(Instant::now());
                 match self
                     .wifi
-                    .connect(&cfg.interface_id, &cfg.wifi_profile, manual_reconnect)
+                    .connect(&cfg.interface_id, &cfg.wifi_profile, false)
                 {
                     Ok(WifiActionResult::Issued) => {
                         detail = format!("已请求连接主校园 Wi-Fi（{}）", cfg.wifi_profile);
@@ -555,8 +584,13 @@ impl MonitorEngine {
                     self.publish_conflict(&cfg, conflict);
                     return cfg.enabled && cfg.keep_awake_on_ac;
                 }
-                if self.policy.record_disconnect_attempt(Instant::now()) {
-                    self.persist_guard_state();
+                self.policy.record_disconnect_attempt(Instant::now());
+                if !self.persist_guard_state() {
+                    return cfg.enabled && cfg.keep_awake_on_ac;
+                }
+                if let Some(conflict) = self.check_legacy_conflict_now(Instant::now()) {
+                    self.publish_conflict(&cfg, conflict);
+                    return cfg.enabled && cfg.keep_awake_on_ac;
                 }
                 match self.wifi.disconnect(&cfg.interface_id, &cfg.wifi_profile) {
                     Ok(WifiActionResult::Issued) => {
@@ -660,12 +694,6 @@ impl MonitorEngine {
         let policy = &mut self.policy;
         let legacy_checker = &self.legacy_checker;
         let outcome = portal::login_with_pre_submit(http, portal_origin, creds, || {
-            // 发包前最后一次复核旧服务冲突
-            if let Some(conflict) = legacy_checker() {
-                let msg = format!("发包前检测到旧服务冲突：{conflict}");
-                store.append_log("ERROR", &msg);
-                return Err(msg);
-            }
             // 写前持久化（Write-Ahead）：凭据发出前必须先可靠落盘 submission_pending = true。
             let pre_state = policy.prepare_pending_submission();
             if let Err(err) = store.save_guard_state(&pre_state) {
@@ -675,21 +703,31 @@ impl MonitorEngine {
                 return Err(msg);
             }
             policy.commit_pending_submission(Instant::now());
+            if let Some(conflict) = legacy_checker() {
+                let msg = format!("发包前检测到旧版冲突：{conflict}");
+                policy.pause_with_reason(&msg);
+                store.append_log("ERROR", &msg);
+                return Err(msg);
+            }
             Ok(())
         });
         Some(outcome)
     }
 
-    fn persist_guard_state(&mut self) {
+    fn persist_guard_state(&mut self) -> bool {
         match self
             .store
             .save_guard_state(&self.policy.snapshot_persisted())
         {
-            Ok(()) => self.policy.mark_safety_pause_persisted(),
+            Ok(()) => {
+                self.policy.mark_safety_pause_persisted();
+                true
+            }
             Err(err) => {
                 let msg = format!("写入守卫状态失败，已安全暂停：{err:#}");
                 self.store.append_log("ERROR", &msg);
                 self.policy.pause_with_reason(msg);
+                false
             }
         }
     }
@@ -972,6 +1010,9 @@ mod tests {
     fn post_submit_persist_failure_keeps_blocking_and_retains_pending_on_disk() {
         let store = isolated_store("post-fail");
         let guard_path = store.guard_state_path();
+        use std::os::windows::fs::OpenOptionsExt;
+        let fault = Arc::new(Mutex::new(None));
+        let fault_ref = fault.clone();
         let login_calls = Arc::new(AtomicU32::new(0));
         let login_calls_ref = login_calls.clone();
 
@@ -1003,8 +1044,14 @@ mod tests {
                 // 现在模拟发包返回时磁盘故障导致后续写盘失败：
                 let saved = std::fs::read_to_string(&guard_path).unwrap();
                 assert!(saved.contains("\"submission_pending\": true"));
-                std::fs::remove_file(&guard_path).unwrap();
-                std::fs::create_dir(&guard_path).unwrap();
+                assert!(saved.contains("\"submission_in_flight\": true"));
+                *fault_ref.lock().unwrap() = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                        .open(&guard_path)
+                        .unwrap(),
+                );
                 ok_json(r#"dr1003({"result":"0","msg":"userid error2"})"#)
             } else {
                 Err(TransportError::Connect("unexpected".into()))
@@ -1040,6 +1087,65 @@ mod tests {
         engine.tick(t0 + Duration::from_secs(120));
         assert_eq!(login_calls.load(Ordering::SeqCst), 1);
 
+        drop(fault.lock().unwrap().take());
+        let mut restarted = RecoveryPolicy::new(&store.load_guard_state().unwrap(), t0);
+        assert!(restarted.is_paused());
+        assert!(restarted.is_submission_pending());
+        let obs = Observation {
+            wifi: WifiState::Ready,
+            direct_online: false,
+            portal: PortalState::NeedsLogin,
+            connectivity: ConnectivityKind::HttpOrTlsFailure,
+            ip_liveness_reachable: None,
+            portal_transport_unreachable: false,
+        };
+        let cfg = store
+            .load_config()
+            .unwrap()
+            .unwrap()
+            .to_policy_settings(true);
+        assert_eq!(
+            restarted
+                .decide(&obs, &cfg, t0 + Duration::from_secs(180))
+                .action,
+            RecoveryAction::None
+        );
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn disconnect_needs_durable_budget_before_wlan_call() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let store = isolated_store("disconnect-persist");
+        let persisted = store.initialize_guard_state().unwrap();
+        let disconnects = Arc::new(AtomicU32::new(0));
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: disconnects.clone(),
+        };
+        let start = Instant::now();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, start),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
+            Err(TransportError::TcpUnreachable("fixture".into()))
+        }))));
+        engine.tick(start);
+        engine.tick(start + Duration::from_secs(15));
+        let previous = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(store.guard_state_path())
+            .unwrap();
+        engine.tick(start + Duration::from_secs(31));
+        assert!(engine.policy.has_safety_pause());
+        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+        drop(previous);
+        assert_eq!(store.load_guard_state().unwrap().disconnect_attempts, 0);
         let _ = std::fs::remove_dir_all(store.root());
     }
 
@@ -1113,9 +1219,13 @@ mod tests {
         assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
 
         // 管理员通过 reconnect.req 委托后，守护者在下一轮立即消费并执行重连
-        store.write_reconnect_request().unwrap();
+        let (session, consumer) = store.register_reconnect_consumer().unwrap();
+        engine.reconnect_session = Some(session);
+        let request = store.write_reconnect_request().unwrap();
         engine.tick(t0 + Duration::from_millis(800));
         assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
+        assert!(store.read_reconnect_reply(&request).unwrap().unwrap().0);
+        drop(consumer);
         assert!(!store.reconnect_request_path().exists());
 
         let _ = std::fs::remove_dir_all(store.root());

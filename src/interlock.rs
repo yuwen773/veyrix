@@ -5,7 +5,7 @@
 //! 采用两道独立防线：
 //! 1. **机器级 Windows 命名互斥量**（`Global\Veyrix.Guardian.Mutex`）：
 //!    - 跨 Session 0（服务）与用户会话生效，且**独立于数据目录**（即使不同 debug `VEYRIX_DATA_DIR` 也无法并发）；
-//!    - 显式设置受保护 SDDL ACL（仅 `SYSTEM` 与 `Administrators` 完全控制），防止低权用户占坑或篡改；
+//!    - 显式设置受保护 SDDL ACL（仅 `SYSTEM` 与 `Administrators` 完全控制），限制已创建对象的访问；
 //!    - 进程退出（含崩溃）时内核自动释放句柄，不会留下“假死锁”。
 //! 2. **数据目录内独占锁文件**（`guardian.lock`，`share_mode(0)`）：作为第二层防线。
 
@@ -24,14 +24,13 @@ use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 
 use crate::scm;
-use crate::store::Store;
+use crate::store::{Store, verify_regular_object};
 
-const LOCK_FILE_NAME: &str = "guardian.lock";
 /// 机器级守护者命名互斥量（跨 Session 0 与用户会话，独立于数据目录）。
 pub const GLOBAL_GUARDIAN_MUTEX: &str = r"Global\Veyrix.Guardian.Mutex";
 /// 机器级安装/升级互斥量，防止多个 `veyrix install` 并发修改 SCM 与二进制。
 pub const GLOBAL_INSTALL_MUTEX: &str = r"Global\Veyrix.Install.Mutex";
-/// 仅允许 SYSTEM 与 Administrators 访问全局互斥量，拒绝普通用户占坑/篡改。
+/// 仅允许 SYSTEM 与 Administrators 访问全局互斥量，拒绝普通用户访问已创建的对象。
 pub const PRIVILEGED_MUTEX_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
@@ -79,6 +78,15 @@ impl std::fmt::Display for MutexAcquireError {
 impl std::error::Error for MutexAcquireError {}
 
 impl NamedMutexGuard {
+    fn open(name: &str) -> Result<Self> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error()).context("无法打开已有的命名租约");
+        }
+        Ok(Self { handle })
+    }
+
     pub fn acquire(
         name: &str,
         privileged_acl: bool,
@@ -169,6 +177,30 @@ pub struct InstallLease {
 }
 
 impl InstallLease {
+    pub fn admit_service(token: Option<&str>) -> Result<(Option<Self>, bool)> {
+        if let Some(token) = token.filter(|token| {
+            token.len() <= 64
+                && (token.starts_with("0-") || token.starts_with("1-"))
+                && token.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        }) && NamedMutexGuard::open(GLOBAL_INSTALL_MUTEX).is_ok()
+            && NamedMutexGuard::open(&service_ticket_name(token)).is_ok()
+        {
+            return Ok((None, token.starts_with("1-")));
+        }
+        Ok((Some(Self::acquire()?), false))
+    }
+
+    pub fn service_start_ticket(handoff: bool) -> Result<(String, NamedMutexGuard)> {
+        let token = format!(
+            "{}-{}-{}",
+            u8::from(handoff),
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let marker = NamedMutexGuard::acquire(&service_ticket_name(&token), true)?;
+        Ok((token, marker))
+    }
+
     pub fn acquire() -> Result<Self> {
         Self::acquire_named(GLOBAL_INSTALL_MUTEX, true)
     }
@@ -184,10 +216,20 @@ impl InstallLease {
     }
 }
 
+fn service_ticket_name(token: &str) -> String {
+    format!(r"Global\Veyrix.ServiceStart.{token}")
+}
+
+pub fn lock_idle_guardian() -> Result<NamedMutexGuard> {
+    NamedMutexGuard::acquire(GLOBAL_GUARDIAN_MUTEX, true)
+        .context("守护者尚未退出或无法确认排他操作权")
+}
+
 #[derive(Debug)]
 pub struct GuardianLease {
-    _mutex: NamedMutexGuard,
     _file: File,
+    _storage_pins: Vec<File>,
+    _mutex: NamedMutexGuard,
     path: PathBuf,
 }
 
@@ -210,6 +252,11 @@ impl GuardianLease {
             true,
             legacy_service_conflict,
         )
+    }
+
+    pub fn accept_installer_handoff(store: &Store) -> Result<Self> {
+        let mutex = NamedMutexGuard::open(GLOBAL_GUARDIAN_MUTEX)?;
+        Self::finish_acquire(store, mutex, legacy_service_conflict)
     }
 
     /// 供 `veyrix reconnect` 协调网络操作执行权：
@@ -244,39 +291,11 @@ impl GuardianLease {
             }
             Err(err) => bail!("获取守护互斥锁失败：{err}"),
         };
-        store
-            .ensure_dirs()
-            .context("创建数据目录失败（请使用管理员终端）")?;
-        let path = store.root().join(LOCK_FILE_NAME);
-        if scm::path_is_reparse_point(&path)? {
-            bail!("安全拒绝：守护锁文件是重解析点：{}", path.display());
-        }
-        let file = match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(err) if err.raw_os_error() == Some(32) => {
-                return Ok(ReconnectLeaseOutcome::GuardianActive);
-            }
-            Err(err) => {
-                bail!(
-                    "打开守护锁失败：{}（{err}）；请确认以管理员身份运行",
-                    path.display()
-                );
-            }
-        };
-        if let Some(reason) = legacy_check() {
-            bail!("取得锁后再次检测到旧版服务冲突，已放弃重连：{reason}");
-        }
-        Ok(ReconnectLeaseOutcome::Acquired(Self {
-            _mutex: mutex,
-            _file: file,
-            path,
-        }))
+        Ok(ReconnectLeaseOutcome::Acquired(Self::finish_acquire(
+            store,
+            mutex,
+            legacy_check,
+        )?))
     }
 
     fn acquire_inner<F>(
@@ -304,12 +323,21 @@ impl GuardianLease {
                 other => anyhow::anyhow!("获取机器级守护互斥锁失败（{role}）：{other}"),
             })?;
 
+        Self::finish_acquire(store, mutex, legacy_check)
+    }
+
+    fn finish_acquire<F>(store: &Store, mutex: NamedMutexGuard, legacy_check: F) -> Result<Self>
+    where
+        F: Fn() -> Option<String>,
+    {
         store
             .ensure_dirs()
             .context("创建数据目录失败（前台运行请使用管理员终端）")?;
-        let path = store.root().join(LOCK_FILE_NAME);
-        if scm::path_is_reparse_point(&path)? {
-            bail!("安全拒绝：守护锁文件是重解析点：{}", path.display());
+        let storage_pins = store.pin_storage()?;
+        store.verify_runtime_storage()?;
+        let path = store.guardian_lock_path();
+        if path.try_exists()? {
+            verify_regular_object(&path)?;
         }
         let file = OpenOptions::new()
             .create(true)
@@ -317,27 +345,17 @@ impl GuardianLease {
             .truncate(false)
             .share_mode(0)
             .open(&path)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(32) {
-                    anyhow::anyhow!(
-                        "已有 Veyrix 守护进程在运行（Windows 服务或前台 run）；{role}拒绝启动。"
-                    )
-                } else {
-                    anyhow::anyhow!(
-                        "打开守护锁失败：{}（{err}）；请确认以管理员身份运行",
-                        path.display()
-                    )
-                }
-            })?;
+            .with_context(|| format!("无法独占守护锁 {}", path.display()))?;
 
         // 拿到全局互斥量与文件锁后再复核一次旧服务，覆盖“检查后旧服务刚好启动”的竞态。
         if let Some(reason) = legacy_check() {
-            bail!("检测到旧版服务冲突（{reason}）；{role}已放弃启动。请先停用旧服务后再试。");
+            bail!("取得守护锁后检测到旧版冲突：{reason}");
         }
 
         Ok(Self {
             _mutex: mutex,
             _file: file,
+            _storage_pins: storage_pins,
             path,
         })
     }
@@ -350,7 +368,56 @@ impl GuardianLease {
 /// 检查所有旧版服务（`AutoNet`、`AutoNetGuard`）是否存在运行、过渡态、开机自启或查询失败冲突。
 /// 失败关闭：无法确认状态时返回 `Some(...)`，阻止一切网络变更。
 pub fn legacy_service_conflict() -> Option<String> {
-    scm::find_legacy_conflict().map(|c| c.summary())
+    scm::find_legacy_conflict()
+        .map(|c| c.summary())
+        .or_else(|| match legacy_process_running() {
+            Ok(Some(name)) => Some(format!("旧版进程 {name} 仍在运行")),
+            Ok(None) => None,
+            Err(err) => Some(format!("无法确认旧版进程状态：{err}")),
+        })
+}
+
+fn legacy_process_running() -> Result<Option<String>> {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error()).context("枚举旧版进程失败");
+    }
+    let _snapshot = NamedMutexGuard { handle };
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = unsafe { Process32FirstW(handle, &mut entry) };
+    while found != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        if [
+            "AutoNet.exe",
+            "AutoNetGuard.exe",
+            "autonet-guard.exe",
+            "auto-net-guard.exe",
+            "AutoNet.Service.exe",
+            "AutoNet.Tray.exe",
+            "AutoNet.Tray.Avalonia.exe",
+        ]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        {
+            return Ok(Some(name));
+        }
+        found = unsafe { Process32NextW(handle, &mut entry) };
+    }
+    if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+        return Err(std::io::Error::last_os_error()).context("读取进程列表失败");
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -476,6 +543,20 @@ mod tests {
         assert!(matches!(outcome2, ReconnectLeaseOutcome::Acquired(_)));
 
         let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn installer_guardian_handle_survives_transfer_without_admission_gap() {
+        let name = format!(r"Local\VeyrixTestHandoff-{}", unique_stamp());
+        let installer = NamedMutexGuard::acquire(&name, false).unwrap();
+        let service = NamedMutexGuard::open(&name).unwrap();
+        drop(installer);
+        assert!(matches!(
+            NamedMutexGuard::acquire(&name, false),
+            Err(MutexAcquireError::AlreadyHeld)
+        ));
+        drop(service);
+        assert!(NamedMutexGuard::acquire(&name, false).is_ok());
     }
 
     #[test]
