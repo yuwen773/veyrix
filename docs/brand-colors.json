@@ -1,0 +1,16 @@
+{
+  "brand": "Veyrix",
+  "version": "1.0",
+  "concept": "H02-D Resonance",
+  "tagline": "Quietly resilient.",
+  "colors": {
+    "iris900": "#4B2E8F",
+    "iris700": "#6C48C6",
+    "iris500": "#8E6FE0",
+    "iris200": "#E8E1F7",
+    "neutral50": "#F9F6F2",
+    "ink": "#211B30",
+    "white": "#FFFFFF",
+    "black": "#000000"
+  }
+}

@@ -1,0 +1,1267 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::os::windows::io::AsRawSocket;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use encoding_rs::Encoding;
+use schannel::schannel_cred::{Direction, SchannelCred};
+use schannel::tls_stream::{Builder as TlsBuilder, HandshakeError, TlsStream};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use url::Url;
+use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};
+
+use crate::wifi::WifiLink;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 512 * 1024;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(450);
+const UDP_DNS_BLOCK_BACKOFF: Duration = Duration::from_secs(30);
+/// 跨厂商公共 DoH IPv4 端点（均通过 SChannel IP-SAN 证书校验，绝不关闭 TLS 校验）。
+pub const DOH_SERVER_IPS: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(223, 5, 5, 5),  // AliDNS
+    Ipv4Addr::new(1, 12, 12, 12), // DNSPod
+];
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn decode_text(&self) -> String {
+        let charset = self
+            .header("content-type")
+            .and_then(extract_charset)
+            .unwrap_or("utf-8");
+        let encoding = Encoding::for_label(charset.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+        let (cow, _, _) = encoding.decode(&self.body);
+        cow.into_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    InvalidUrl(String),
+    Dns(String),
+    Timeout(String),
+    Tls(String),
+    Connect(String),
+    Io(String),
+    InvalidResponse(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUrl(m) => write!(f, "URL 无效：{m}"),
+            Self::Dns(m) => write!(f, "DNS 解析失败：{m}"),
+            Self::Timeout(m) => write!(f, "请求超时：{m}"),
+            Self::Tls(m) => write!(f, "TLS 校验失败：{m}"),
+            Self::Connect(m) => write!(f, "TCP 连接失败：{m}"),
+            Self::Io(m) => write!(f, "网络 I/O 失败：{m}"),
+            Self::InvalidResponse(m) => write!(f, "HTTP 响应格式无效：{m}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+pub trait HttpTransport: Send + Sync {
+    fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError>;
+}
+
+/// 强制绑定到目标 Wi-Fi 网卡的 HTTP/HTTPS 客户端（绕过 Mihomo/TUN 与系统代理）。
+pub struct DirectHttpClient {
+    local_ip: Ipv4Addr,
+    if_index: u32,
+    dns_servers: Vec<Ipv4Addr>,
+    dns_cache: Mutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>>,
+    dns_backoff: Mutex<DnsBackoff>,
+}
+
+/// UDP:53 直连失败后的退避窗口（常见于 TUN 的 WFP 拦截），避免每轮探测都白等超时。
+#[derive(Debug, Default)]
+pub(crate) struct DnsBackoff {
+    blocked_until: Option<Instant>,
+}
+
+impl DnsBackoff {
+    pub fn active(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+    }
+
+    pub fn note_udp_failure(&mut self, now: Instant) {
+        self.blocked_until = Some(now + UDP_DNS_BLOCK_BACKOFF);
+    }
+}
+
+/// 三级 DNS 的后端抽象：真实实现走绑定网卡的 UDP/系统解析/DoH，测试可用假实现。
+pub(crate) trait DnsBackends {
+    fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration)
+    -> Result<Vec<Ipv4Addr>, String>;
+    fn system(&self, host: &str) -> Option<Vec<Ipv4Addr>>;
+    fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError>;
+}
+
+pub(crate) struct TierOutcome {
+    pub result: Result<Vec<Ipv4Addr>, TransportError>,
+    /// 本轮真的尝试过 UDP:53 且全部失败（用于设置退避）。
+    pub udp_failed: bool,
+}
+
+/// 纯编排：Tier1 绑定网卡 UDP:53 → Tier2 系统解析（剔除 Fake-IP）→ Tier3 绑定网卡 DoH。
+/// 解析阶段的任何失败都归为 `TransportError::Dns`，绝不冒充“链路/门户故障”，
+/// 这样策略层才能把纯 DNS 故障与真实断网区分开。
+pub(crate) fn resolve_with_tiers(
+    backends: &dyn DnsBackends,
+    host: &str,
+    deadline: Instant,
+    skip_udp: bool,
+    udp_servers: &[Ipv4Addr],
+) -> TierOutcome {
+    let mut last_err = String::from("无可用 DNS 响应");
+    let mut udp_attempted = false;
+
+    if !skip_udp && !udp_servers.is_empty() {
+        for &dns in udp_servers.iter().take(2) {
+            let Ok(remaining) = remaining_until(deadline) else {
+                break;
+            };
+            udp_attempted = true;
+            let query_timeout = remaining.min(DNS_QUERY_TIMEOUT);
+            match backends.udp(host, dns, query_timeout) {
+                Ok(addrs) if !addrs.is_empty() => {
+                    return TierOutcome {
+                        result: Ok(addrs),
+                        udp_failed: false,
+                    };
+                }
+                Ok(_) => last_err = format!("DNS {dns} 返回空地址列表"),
+                Err(e) => last_err = format!("DNS {dns}: {e}"),
+            }
+        }
+    }
+
+    if let Some(addrs) = backends.system(host) {
+        return TierOutcome {
+            result: Ok(addrs),
+            udp_failed: udp_attempted,
+        };
+    }
+
+    if let Ok(remaining) = remaining_until(deadline)
+        && let Ok(doh_addrs) = backends.doh(host, remaining.min(Duration::from_secs(1)))
+        && !doh_addrs.is_empty()
+    {
+        return TierOutcome {
+            result: Ok(doh_addrs),
+            udp_failed: udp_attempted,
+        };
+    }
+
+    if Instant::now() >= deadline {
+        last_err.push_str("（解析阶段超出时间预算）");
+    }
+    TierOutcome {
+        result: Err(TransportError::Dns(last_err)),
+        udp_failed: udp_attempted,
+    }
+}
+
+impl DnsBackends for DirectHttpClient {
+    fn udp(
+        &self,
+        host: &str,
+        server: Ipv4Addr,
+        timeout: Duration,
+    ) -> Result<Vec<Ipv4Addr>, String> {
+        self.query_dns_server(host, server, timeout)
+    }
+
+    fn system(&self, host: &str) -> Option<Vec<Ipv4Addr>> {
+        resolve_system_real_ipv4(host)
+    }
+
+    fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError> {
+        self.query_pinned_doh(host, timeout)
+    }
+}
+
+impl DirectHttpClient {
+    pub fn from_link(link: &WifiLink) -> Result<Self, TransportError> {
+        let Some(local_ip) = link.address else {
+            return Err(TransportError::Connect("Wi-Fi 尚未获得 IPv4 地址".into()));
+        };
+        if link.if_index == 0 {
+            return Err(TransportError::Connect("Wi-Fi 网卡索引无效".into()));
+        }
+        Ok(Self {
+            local_ip,
+            if_index: link.if_index,
+            dns_servers: link.dns_servers.clone(),
+            dns_cache: Mutex::new(HashMap::new()),
+            dns_backoff: Mutex::new(DnsBackoff::default()),
+        })
+    }
+
+    pub fn matches_link(&self, link: &WifiLink) -> bool {
+        link.address == Some(self.local_ip)
+            && link.if_index == self.if_index
+            && link.dns_servers == self.dns_servers
+    }
+
+    fn resolve_host(&self, host: &str, deadline: Instant) -> Result<Vec<Ipv4Addr>, TransportError> {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            return Ok(vec![ip]);
+        }
+        let key = host.to_ascii_lowercase();
+        if let Ok(cache) = self.dns_cache.lock()
+            && let Some((until, addrs)) = cache.get(&key)
+            && *until > Instant::now()
+        {
+            return Ok(addrs.clone());
+        }
+
+        let now = Instant::now();
+        let skip_udp = self
+            .dns_backoff
+            .lock()
+            .map(|backoff| backoff.active(now))
+            .unwrap_or(false);
+        let outcome = resolve_with_tiers(self, host, deadline, skip_udp, &self.dns_servers);
+        if outcome.udp_failed
+            && let Ok(mut backoff) = self.dns_backoff.lock()
+        {
+            backoff.note_udp_failure(Instant::now());
+        }
+        let addrs = outcome.result?;
+        Ok(self.cache_dns(key, addrs))
+    }
+
+    fn cache_dns(&self, key: String, addrs: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+        if let Ok(mut cache) = self.dns_cache.lock() {
+            cache.insert(key, (Instant::now() + DNS_CACHE_TTL, addrs.clone()));
+        }
+        addrs
+    }
+
+    /// 经绑定 Wi-Fi 网卡的 443 端口依次请求多个公共 DoH 端点（绕过 WFP 53 端口拦截与单点故障）。
+    fn query_pinned_doh(
+        &self,
+        host: &str,
+        timeout: Duration,
+    ) -> Result<Vec<Ipv4Addr>, TransportError> {
+        let deadline = Instant::now() + timeout;
+        resolve_doh_with_servers(&DOH_SERVER_IPS, deadline, |server_ip, step_deadline| {
+            self.query_pinned_doh_server(server_ip, host, step_deadline)
+        })
+    }
+
+    fn query_pinned_doh_server(
+        &self,
+        doh_ip: Ipv4Addr,
+        host: &str,
+        deadline: Instant,
+    ) -> Result<Vec<Ipv4Addr>, TransportError> {
+        let tcp = self.connect_tcp(&[doh_ip], 443, deadline)?;
+        let remaining = remaining_until(deadline)?;
+        tcp.set_read_timeout(Some(remaining))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        tcp.set_write_timeout(Some(remaining))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+
+        let ip_str = doh_ip.to_string();
+        let cred = SchannelCred::builder()
+            .acquire(Direction::Outbound)
+            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let mut tls = TlsBuilder::new()
+            .domain(&ip_str)
+            .connect(cred, tcp)
+            .map_err(|_| TransportError::Tls(format!("DoH({ip_str}) TLS 握手失败")))?;
+
+        let encoded_host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
+        let req = format!(
+            "GET /resolve?name={encoded_host}&type=1 HTTP/1.1\r\nHost: {ip_str}\r\nAccept: application/dns-json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_and_read_http(&mut tls, req.as_bytes(), deadline)?;
+        if resp.status != 200 {
+            return Err(TransportError::Dns(format!(
+                "DoH({ip_str}) HTTP {}",
+                resp.status
+            )));
+        }
+        parse_doh_json_a_records(&resp.decode_text()).map_err(TransportError::Dns)
+    }
+
+    fn query_dns_server(
+        &self,
+        host: &str,
+        dns_server: Ipv4Addr,
+        timeout: Duration,
+    ) -> Result<Vec<Ipv4Addr>, String> {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| e.to_string())?;
+        pin_socket_v4(&sock, self.if_index, self.local_ip).map_err(|e| e.to_string())?;
+        let udp: UdpSocket = sock.into();
+        udp.set_read_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
+        udp.set_write_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
+        udp.connect(SocketAddr::V4(SocketAddrV4::new(dns_server, 53)))
+            .map_err(|e| e.to_string())?;
+
+        let tx_id = pseudo_rand_u16();
+        let query = build_dns_a_query(host, tx_id)?;
+        udp.send(&query).map_err(|e| e.to_string())?;
+
+        let mut buf = [0u8; 4096];
+        let n = udp.recv(&mut buf).map_err(|e| e.to_string())?;
+        parse_dns_a_response(&buf[..n], tx_id, host)
+    }
+
+    fn connect_tcp(
+        &self,
+        addrs: &[Ipv4Addr],
+        port: u16,
+        deadline: Instant,
+    ) -> Result<TcpStream, TransportError> {
+        let mut last_err = None;
+        for &ip in addrs {
+            let remaining = remaining_until(deadline)?;
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+                .map_err(|e| TransportError::Connect(e.to_string()))?;
+            pin_socket_v4(&sock, self.if_index, self.local_ip)
+                .map_err(|e| TransportError::Connect(e.to_string()))?;
+            let remote = SockAddr::from(SocketAddrV4::new(ip, port));
+            match sock.connect_timeout(&remote, remaining) {
+                Ok(()) => {
+                    let stream: TcpStream = sock.into();
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        match last_err {
+            Some(e) if is_timeout_io(&e) => Err(TransportError::Timeout(e.to_string())),
+            Some(e) => Err(TransportError::Connect(e.to_string())),
+            None => Err(TransportError::Connect("没有可连接的 IPv4 地址".into())),
+        }
+    }
+}
+
+impl HttpTransport for DirectHttpClient {
+    fn get(&self, raw_url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+        let deadline = Instant::now() + timeout;
+        let parsed = Url::parse(raw_url).map_err(|e| TransportError::InvalidUrl(e.to_string()))?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(TransportError::InvalidUrl(format!(
+                "不支持的协议：{scheme}"
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| TransportError::InvalidUrl("缺少主机名".into()))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| TransportError::InvalidUrl("缺少端口".into()))?;
+        let host_header = match (scheme, parsed.port()) {
+            ("http", Some(80)) | ("https", Some(443)) | (_, None) => host.to_string(),
+            (_, Some(p)) => format!("{host}:{p}"),
+        };
+        let mut target = parsed.path().to_string();
+        if target.is_empty() {
+            target.push('/');
+        }
+        if let Some(q) = parsed.query() {
+            target.push('?');
+            target.push_str(q);
+        }
+
+        let addrs = self.resolve_host(host, deadline)?;
+        let tcp = self.connect_tcp(&addrs, port, deadline)?;
+        let remaining = remaining_until(deadline)?;
+        tcp.set_read_timeout(Some(remaining))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        tcp.set_write_timeout(Some(remaining))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Veyrix/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+
+        if scheme == "https" {
+            let cred = SchannelCred::builder()
+                .acquire(Direction::Outbound)
+                .map_err(|e| TransportError::Tls(e.to_string()))?;
+            let mut tls: TlsStream<TcpStream> =
+                match TlsBuilder::new().domain(host).connect(cred, tcp) {
+                    Ok(s) => s,
+                    Err(HandshakeError::Failure(e)) => {
+                        if is_timeout_io(&e) {
+                            return Err(TransportError::Timeout(e.to_string()));
+                        }
+                        return Err(TransportError::Tls(e.to_string()));
+                    }
+                    Err(HandshakeError::Interrupted(_)) => {
+                        return Err(TransportError::Tls("TLS 握手意外中断".into()));
+                    }
+                };
+            send_and_read_http(&mut tls, request.as_bytes(), deadline)
+        } else {
+            let mut stream = tcp;
+            send_and_read_http(&mut stream, request.as_bytes(), deadline)
+        }
+    }
+}
+
+/// 在总时间预算内依次尝试多个 DoH 服务器，任一返回非空有效 IPv4 即成功。
+pub(crate) fn resolve_doh_with_servers<F>(
+    servers: &[Ipv4Addr],
+    deadline: Instant,
+    mut query_one: F,
+) -> Result<Vec<Ipv4Addr>, TransportError>
+where
+    F: FnMut(Ipv4Addr, Instant) -> Result<Vec<Ipv4Addr>, TransportError>,
+{
+    let mut last_err = TransportError::Dns("未配置可用的 DoH 服务器".into());
+    for (idx, &server) in servers.iter().enumerate() {
+        let Ok(remaining) = remaining_until(deadline) else {
+            break;
+        };
+        let left_count = (servers.len() - idx) as u32;
+        let per_server_budget = if left_count > 1 {
+            (remaining / left_count)
+                .max(Duration::from_millis(250))
+                .min(remaining)
+        } else {
+            remaining
+        };
+        let step_deadline = Instant::now() + per_server_budget;
+        match query_one(server, step_deadline) {
+            Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+            Ok(_) => last_err = TransportError::Dns(format!("DoH({server}) 返回空地址列表")),
+            Err(err) => last_err = TransportError::Dns(format!("DoH({server}): {err}")),
+        }
+    }
+    Err(last_err)
+}
+
+fn send_and_read_http<S: Read + Write>(
+    stream: &mut S,
+    req_bytes: &[u8],
+    deadline: Instant,
+) -> Result<HttpResponse, TransportError> {
+    remaining_until(deadline)?;
+    stream.write_all(req_bytes).map_err(classify_io_err)?;
+    stream.flush().map_err(classify_io_err)?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        remaining_until(deadline)?;
+        let n = stream.read(&mut chunk).map_err(classify_io_err)?;
+        if n == 0 {
+            return Err(TransportError::InvalidResponse(
+                "对端在返回响应头前关闭连接".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err(TransportError::InvalidResponse(
+                "HTTP 响应头超出上限".into(),
+            ));
+        }
+    };
+
+    let (status, headers) = parse_response_head(&raw[..header_end])?;
+    let initial_body = raw[header_end + 4..].to_vec();
+    let is_chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| {
+            v.trim()
+                .parse::<usize>()
+                .map_err(|_| TransportError::InvalidResponse("Content-Length 无效".into()))
+        })
+        .transpose()?;
+
+    if let Some(len) = content_length
+        && len > MAX_BODY_BYTES
+    {
+        return Err(TransportError::InvalidResponse(
+            "HTTP 响应体超过 512KB 上限".into(),
+        ));
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(stream, initial_body, deadline)?
+    } else if let Some(expected_len) = content_length {
+        read_exact_body(stream, initial_body, expected_len, deadline)?
+    } else if (300..400).contains(&status) || status == 204 || status == 304 {
+        // 校园网关 302 重定向经常不带 Content-Length 且不立刻发 FIN，拿到头部即可返回。
+        initial_body
+    } else {
+        read_until_eof(stream, initial_body, deadline)?
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn read_exact_body<S: Read>(
+    stream: &mut S,
+    mut buf: Vec<u8>,
+    expected: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportError> {
+    if buf.len() >= expected {
+        buf.truncate(expected);
+        return Ok(buf);
+    }
+    let mut tmp = [0u8; 4096];
+    while buf.len() < expected {
+        remaining_until(deadline)?;
+        let need = (expected - buf.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..need]).map_err(classify_io_err)?;
+        if n == 0 {
+            return Err(TransportError::InvalidResponse(
+                "HTTP 响应体被提前截断".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(buf)
+}
+
+fn read_until_eof<S: Read>(
+    stream: &mut S,
+    mut buf: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportError> {
+    if buf.len() > MAX_BODY_BYTES {
+        return Err(TransportError::InvalidResponse(
+            "HTTP 响应体超过 512KB 上限".into(),
+        ));
+    }
+    let mut tmp = [0u8; 4096];
+    loop {
+        remaining_until(deadline)?;
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset && !buf.is_empty() => break,
+            Err(e) => return Err(classify_io_err(e)),
+        };
+        if buf.len() + n > MAX_BODY_BYTES {
+            return Err(TransportError::InvalidResponse(
+                "HTTP 响应体超过 512KB 上限".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(buf)
+}
+
+fn read_chunked_body<S: Read>(
+    stream: &mut S,
+    mut raw: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportError> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        // 读取块长度行（直到 \r\n）
+        let line_end = loop {
+            if let Some(rel) = find_crlf(&raw[cursor..]) {
+                break cursor + rel;
+            }
+            remaining_until(deadline)?;
+            let n = stream.read(&mut tmp).map_err(classify_io_err)?;
+            if n == 0 {
+                return Err(TransportError::InvalidResponse(
+                    "分块响应在块头处截断".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if raw.len() > MAX_BODY_BYTES * 2 {
+                return Err(TransportError::InvalidResponse("分块响应超过上限".into()));
+            }
+        };
+
+        let size_line = std::str::from_utf8(&raw[cursor..line_end])
+            .map_err(|_| TransportError::InvalidResponse("分块大小不是有效 ASCII".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| TransportError::InvalidResponse(format!("无效的分块大小：{hex_part}")))?;
+        cursor = line_end + 2;
+
+        if chunk_size == 0 {
+            break;
+        }
+        if out.len() + chunk_size > MAX_BODY_BYTES {
+            return Err(TransportError::InvalidResponse(
+                "分块响应体超过 512KB 上限".into(),
+            ));
+        }
+
+        let needed = cursor + chunk_size + 2;
+        while raw.len() < needed {
+            remaining_until(deadline)?;
+            let n = stream.read(&mut tmp).map_err(classify_io_err)?;
+            if n == 0 {
+                return Err(TransportError::InvalidResponse("分块数据被提前截断".into()));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+
+        out.extend_from_slice(&raw[cursor..cursor + chunk_size]);
+        if &raw[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
+            return Err(TransportError::InvalidResponse("分块结尾缺少 CRLF".into()));
+        }
+        cursor += chunk_size + 2;
+    }
+    Ok(out)
+}
+
+pub fn parse_response_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), TransportError> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| TransportError::InvalidResponse("HTTP 响应头编码无效".into()))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| TransportError::InvalidResponse("缺少 HTTP 状态行".into()))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(TransportError::InvalidResponse(format!(
+            "非 HTTP/1.x 响应：{version}"
+        )));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| TransportError::InvalidResponse("无法解析 HTTP 状态码".into()))?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Ok((status, headers))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn extract_charset(content_type: &str) -> Option<&str> {
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("charset")
+        {
+            return Some(v.trim().trim_matches('"').trim_matches('\''));
+        }
+    }
+    None
+}
+
+fn pin_socket_v4(sock: &Socket, if_index: u32, local_ip: Ipv4Addr) -> io::Result<()> {
+    // Windows IP_UNICAST_IF 接收网络字节序（大端）的 DWORD 接口索引。
+    let be_index = if_index.to_be();
+    let rc = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&be_index as *const u32).cast::<u8>(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    sock.bind(&SockAddr::from(SocketAddrV4::new(local_ip, 0)))?;
+    Ok(())
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration, TransportError> {
+    let now = Instant::now();
+    if now >= deadline {
+        Err(TransportError::Timeout("超出阶段时间预算".into()))
+    } else {
+        Ok(deadline - now)
+    }
+}
+
+fn is_timeout_io(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn classify_io_err(err: io::Error) -> TransportError {
+    if is_timeout_io(&err) {
+        TransportError::Timeout(err.to_string())
+    } else {
+        TransportError::Io(err.to_string())
+    }
+}
+
+fn pseudo_rand_u16() -> u16 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let v = (RandomState::new().build_hasher().finish() & 0xffff) as u16;
+    if v == 0 { 1 } else { v }
+}
+
+pub fn is_usable_resolved_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    !is_fake_ip
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+fn resolve_system_real_ipv4(host: &str) -> Option<Vec<Ipv4Addr>> {
+    use std::net::ToSocketAddrs;
+    let iter = (host, 0u16).to_socket_addrs().ok()?;
+    let mut out = Vec::new();
+    for sa in iter {
+        if let SocketAddr::V4(v4) = sa {
+            let ip = *v4.ip();
+            if is_usable_resolved_ipv4(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+pub fn parse_doh_json_a_records(body: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("DoH JSON 解析失败：{e}"))?;
+    let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut ips = Vec::new();
+    for ans in answers {
+        if ans.get("type").and_then(|v| v.as_u64()) == Some(1)
+            && let Some(data) = ans.get("data").and_then(|v| v.as_str())
+            && let Ok(ip) = data.parse::<Ipv4Addr>()
+            && is_usable_resolved_ipv4(ip)
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    }
+    Ok(ips)
+}
+
+// ---------------------------------------------------------------------------
+// 精简 RFC 1035 DNS A 记录查询与解析（确保 DNS 不走系统默认路由/TUN）
+// ---------------------------------------------------------------------------
+
+pub fn build_dns_a_query(host: &str, id: u16) -> Result<Vec<u8>, String> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return Err("DNS 域名无效".into());
+    }
+    let mut packet = Vec::with_capacity(64);
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err("DNS 标签长度非法".into());
+        }
+        packet.push(bytes.len() as u8);
+        packet.extend_from_slice(bytes);
+    }
+    packet.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    Ok(packet)
+}
+
+pub fn parse_dns_a_response(
+    data: &[u8],
+    expected_id: u16,
+    expected_host: &str,
+) -> Result<Vec<Ipv4Addr>, String> {
+    if data.len() < 12 {
+        return Err("DNS 响应过短".into());
+    }
+    let id = u16::from_be_bytes([data[0], data[1]]);
+    if id != expected_id {
+        return Err("DNS 事务 ID 不匹配".into());
+    }
+    // QR=1, Opcode=0, TC=0, RCODE=0
+    if (data[2] & 0xf8) != 0x80 || (data[2] & 0x02) != 0 || (data[3] & 0x0f) != 0 {
+        return Err("DNS 响应标志异常".into());
+    }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]);
+    let ancount = u16::from_be_bytes([data[6], data[7]]);
+    if qdcount != 1 {
+        return Err("DNS 问题数不为 1".into());
+    }
+
+    let mut offset = 12usize;
+    let question = read_dns_name(data, &mut offset)?;
+    if offset + 4 > data.len() {
+        return Err("DNS 问题段截断".into());
+    }
+    let qtype = u16::from_be_bytes([data[offset], data[offset + 1]]);
+    let qclass = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+    if qtype != 1 || qclass != 1 {
+        return Err("DNS 问题不是 IN A".into());
+    }
+    if !question.eq_ignore_ascii_case(expected_host.trim_end_matches('.')) {
+        return Err("DNS 响应域名与请求不匹配".into());
+    }
+    offset += 4;
+
+    let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut cnames: Vec<(String, String)> = Vec::new();
+    for _ in 0..ancount {
+        let owner = read_dns_name(data, &mut offset)?;
+        if offset + 10 > data.len() {
+            return Err("DNS 回答头截断".into());
+        }
+        let rtype = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let rclass = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+        let rdlen = u16::from_be_bytes([data[offset + 8], data[offset + 9]]) as usize;
+        offset += 10;
+        if offset + rdlen > data.len() {
+            return Err("DNS 回答载荷截断".into());
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            a_records.push((
+                owner.to_ascii_lowercase(),
+                Ipv4Addr::new(
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ),
+            ));
+        } else if rtype == 5 && rclass == 1 {
+            let mut cname_off = offset;
+            let target = read_dns_name(data, &mut cname_off)?;
+            if cname_off != offset + rdlen {
+                return Err("DNS CNAME 长度不一致".into());
+            }
+            cnames.push((owner.to_ascii_lowercase(), target.to_ascii_lowercase()));
+        }
+        offset += rdlen;
+    }
+
+    let mut allowed = HashSet::new();
+    allowed.insert(question.to_ascii_lowercase());
+    for _ in 0..cnames.len() {
+        for (owner, target) in &cnames {
+            if allowed.contains(owner) {
+                allowed.insert(target.clone());
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    for (owner, ip) in a_records {
+        if allowed.contains(&owner) && !result.contains(&ip) {
+            result.push(ip);
+        }
+    }
+    Ok(result)
+}
+
+fn read_dns_name(data: &[u8], offset: &mut usize) -> Result<String, String> {
+    let mut labels = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = *offset;
+    let mut jumped = false;
+
+    for _ in 0..128 {
+        if cursor >= data.len() || !seen.insert(cursor) {
+            return Err("DNS 域名指针越界或循环".into());
+        }
+        let len = data[cursor] as usize;
+        cursor += 1;
+        if !jumped {
+            *offset = cursor;
+        }
+        if len == 0 {
+            return Ok(labels.join("."));
+        }
+        if (len & 0xc0) == 0xc0 {
+            if cursor >= data.len() {
+                return Err("DNS 压缩指针截断".into());
+            }
+            let ptr_target = ((len & 0x3f) << 8) | (data[cursor] as usize);
+            cursor += 1;
+            if !jumped {
+                *offset = cursor;
+            }
+            jumped = true;
+            cursor = ptr_target;
+            continue;
+        }
+        if len > 63 || cursor + len > data.len() {
+            return Err("DNS 标签越界".into());
+        }
+        let label = std::str::from_utf8(&data[cursor..cursor + len])
+            .map_err(|_| "DNS 标签编码无效".to_string())?;
+        labels.push(label.to_string());
+        cursor += len;
+        if !jumped {
+            *offset = cursor;
+        }
+    }
+    Err("DNS 域名过长".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn dns_query_and_cname_response_roundtrip() {
+        let q = build_dns_a_query("www.baidu.com", 0x1234).unwrap();
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+
+        // 构造包含 CNAME + 指针压缩 + A 记录的 DNS 响应
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&[
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // Question: www.baidu.com IN A (offset 12)
+        resp.extend_from_slice(&[3]);
+        resp.extend_from_slice(b"www");
+        resp.extend_from_slice(&[5]);
+        resp.extend_from_slice(b"baidu");
+        resp.extend_from_slice(&[3]);
+        resp.extend_from_slice(b"com");
+        resp.extend_from_slice(&[0, 0, 1, 0, 1]);
+        // Answer 1: ptr 12 -> CNAME a.shifen.com
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60]);
+        let cname_start = resp.len() + 2;
+        let cname_rdata = [
+            1, b'a', 6, b's', b'h', b'i', b'f', b'e', b'n', 3, b'c', b'o', b'm', 0,
+        ];
+        resp.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&cname_rdata);
+        // Answer 2: ptr cname_start -> A 110.242.68.3
+        resp.extend_from_slice(&[
+            0xc0,
+            cname_start as u8,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            4,
+            110,
+            242,
+            68,
+            3,
+        ]);
+
+        let addrs = parse_dns_a_response(&resp, 0x1234, "www.baidu.com").unwrap();
+        assert_eq!(addrs, vec![Ipv4Addr::new(110, 242, 68, 3)]);
+    }
+
+    #[test]
+    fn http_chunked_and_gbk_decoding() {
+        let gbk_bytes = encoding_rs::GBK
+            .encode("只能绑定指定的VLAN设备")
+            .0
+            .into_owned();
+        let hex_len = format!("{:x}", gbk_bytes.len());
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=gb2312\r\nTransfer-Encoding: chunked\r\n\r\n");
+        wire.extend_from_slice(hex_len.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&gbk_bytes);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        struct MockStream(Cursor<Vec<u8>>);
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut s = MockStream(Cursor::new(wire));
+        let resp = send_and_read_http(
+            &mut s,
+            b"GET / HTTP/1.1\r\n\r\n",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.decode_text(), "只能绑定指定的VLAN设备");
+    }
+
+    #[test]
+    fn filters_fake_ip_and_parses_doh_json() {
+        assert!(!is_usable_resolved_ipv4(Ipv4Addr::new(198, 18, 0, 3)));
+        assert!(!is_usable_resolved_ipv4(Ipv4Addr::new(198, 19, 255, 1)));
+        assert!(!is_usable_resolved_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_usable_resolved_ipv4(Ipv4Addr::new(192, 168, 7, 221)));
+        assert!(is_usable_resolved_ipv4(Ipv4Addr::new(183, 2, 172, 177)));
+
+        let sample = r#"{"Status":0,"Answer":[{"name":"www.microsoft.com.","type":5,"data":"www.microsoft.com-c-3.edgekey.net."},{"name":"e13678.dscb.akamaiedge.net.","type":1,"data":"23.48.202.98"}]}"#;
+        let ips = parse_doh_json_a_records(sample).unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(23, 48, 202, 98)]);
+    }
+
+    struct FakeDns {
+        udp: Result<Vec<Ipv4Addr>, String>,
+        system: Option<Vec<Ipv4Addr>>,
+        doh: Result<Vec<Ipv4Addr>, TransportError>,
+        udp_calls: std::sync::atomic::AtomicU32,
+        system_calls: std::sync::atomic::AtomicU32,
+        doh_calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl FakeDns {
+        fn new(
+            udp: Result<Vec<Ipv4Addr>, String>,
+            system: Option<Vec<Ipv4Addr>>,
+            doh: Result<Vec<Ipv4Addr>, TransportError>,
+        ) -> Self {
+            Self {
+                udp,
+                system,
+                doh,
+                udp_calls: std::sync::atomic::AtomicU32::new(0),
+                system_calls: std::sync::atomic::AtomicU32::new(0),
+                doh_calls: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+
+        fn calls(&self) -> (u32, u32, u32) {
+            (
+                self.udp_calls.load(std::sync::atomic::Ordering::SeqCst),
+                self.system_calls.load(std::sync::atomic::Ordering::SeqCst),
+                self.doh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl DnsBackends for FakeDns {
+        fn udp(
+            &self,
+            _host: &str,
+            _server: Ipv4Addr,
+            _timeout: Duration,
+        ) -> Result<Vec<Ipv4Addr>, String> {
+            self.udp_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.udp.clone()
+        }
+
+        fn system(&self, _host: &str) -> Option<Vec<Ipv4Addr>> {
+            self.system_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.system.clone()
+        }
+
+        fn doh(&self, _host: &str, _timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError> {
+            self.doh_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.doh.clone()
+        }
+    }
+
+    fn tier_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
+
+    fn real_ip() -> Vec<Ipv4Addr> {
+        vec![Ipv4Addr::new(183, 2, 172, 177)]
+    }
+
+    #[test]
+    fn dns_tier1_udp_success_skips_later_tiers() {
+        let fake = FakeDns::new(
+            Ok(real_ip()),
+            Some(vec![Ipv4Addr::new(1, 1, 1, 1)]),
+            Ok(vec![]),
+        );
+        let out = resolve_with_tiers(
+            &fake,
+            "www.baidu.com",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(8, 8, 8, 8)],
+        );
+        assert_eq!(out.result.unwrap(), real_ip());
+        assert!(!out.udp_failed);
+        assert_eq!(fake.calls(), (1, 0, 0));
+    }
+
+    #[test]
+    fn dns_tier2_system_resolution_used_when_udp_blocked_and_backoff_flag_set() {
+        let fake = FakeDns::new(
+            Err("WSAEACCES".into()),
+            Some(vec![Ipv4Addr::new(192, 168, 7, 221)]),
+            Ok(vec![]),
+        );
+        let out = resolve_with_tiers(
+            &fake,
+            "login.csust.edu.cn",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(192, 168, 1, 1)],
+        );
+        assert_eq!(out.result.unwrap(), vec![Ipv4Addr::new(192, 168, 7, 221)]);
+        assert!(out.udp_failed, "UDP 全失败后必须标记退避");
+        assert_eq!(fake.calls().2, 0, "系统解析成功时不应再走 DoH");
+    }
+
+    #[test]
+    fn dns_tier3_doh_used_when_system_only_returns_fake_ip() {
+        // 系统解析只拿到 Fake-IP 时由 resolve_system_real_ipv4 过滤成 None，进而触发 DoH。
+        let fake = FakeDns::new(
+            Err("blocked".into()),
+            None,
+            Ok(vec![Ipv4Addr::new(23, 48, 202, 98)]),
+        );
+        let out = resolve_with_tiers(
+            &fake,
+            "www.microsoft.com",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(8, 8, 8, 8)],
+        );
+        assert_eq!(out.result.unwrap(), vec![Ipv4Addr::new(23, 48, 202, 98)]);
+        assert_eq!(fake.calls(), (1, 1, 1));
+    }
+
+    #[test]
+    fn dns_all_tiers_failure_is_classified_as_dns_not_timeout() {
+        let fake = FakeDns::new(
+            Err("timeout".into()),
+            None,
+            Err(TransportError::Dns("doh".into())),
+        );
+        let out = resolve_with_tiers(
+            &fake,
+            "www.baidu.com",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(8, 8, 8, 8)],
+        );
+        assert!(matches!(out.result, Err(TransportError::Dns(_))));
+        assert!(out.udp_failed);
+    }
+
+    #[test]
+    fn dns_backoff_suppresses_udp_until_window_passes() {
+        let mut backoff = DnsBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.active(t0));
+        backoff.note_udp_failure(t0);
+        assert!(backoff.active(t0 + Duration::from_secs(1)));
+        assert!(!backoff.active(t0 + UDP_DNS_BLOCK_BACKOFF + Duration::from_secs(1)));
+
+        let fake = FakeDns::new(Ok(real_ip()), None, Ok(vec![]));
+        let out = resolve_with_tiers(
+            &fake,
+            "www.baidu.com",
+            tier_deadline(),
+            true,
+            &[Ipv4Addr::new(8, 8, 8, 8)],
+        );
+        assert!(out.result.is_err());
+        assert_eq!(fake.calls().0, 0, "退避期间不得再尝试 UDP");
+    }
+
+    #[test]
+    fn doh_falls_back_to_secondary_server_when_primary_fails() {
+        let mut tried = Vec::new();
+        let res = resolve_doh_with_servers(
+            &DOH_SERVER_IPS,
+            Instant::now() + Duration::from_secs(2),
+            |ip, _| {
+                tried.push(ip);
+                if ip == DOH_SERVER_IPS[0] {
+                    Err(TransportError::Connect("primary blocked".into()))
+                } else {
+                    Ok(vec![Ipv4Addr::new(183, 2, 172, 177)])
+                }
+            },
+        );
+        assert_eq!(res.unwrap(), vec![Ipv4Addr::new(183, 2, 172, 177)]);
+        assert_eq!(tried, DOH_SERVER_IPS.to_vec());
+    }
+
+    #[test]
+    fn doh_all_servers_failed_returns_dns_error() {
+        let res = resolve_doh_with_servers(
+            &DOH_SERVER_IPS,
+            Instant::now() + Duration::from_secs(2),
+            |ip, _| Err(TransportError::Timeout(format!("{ip} timeout"))),
+        );
+        assert!(matches!(res, Err(TransportError::Dns(_))));
+    }
+
+    #[test]
+    fn schannel_client_credential_acquires_offline() {
+        let cred = SchannelCred::builder()
+            .acquire(Direction::Outbound)
+            .expect("SChannel 客户端协议凭据应可在离线环境获取");
+        drop(cred);
+    }
+}

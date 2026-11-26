@@ -1,0 +1,1209 @@
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use zeroize::Zeroize;
+
+use crate::policy::{PersistedGuardState, PolicySettings};
+use crate::portal::{Credentials, PORTAL_ORIGIN, is_supported_portal_origin};
+use crate::probe::ConnectivityKind;
+use crate::wifi::parse_guid;
+
+pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Veyrix";
+/// 过渡版 AutoNetGuard 数据目录（用于安全状态保守迁移，绝不写入或删除旧目录）。
+pub const LEGACY_AUTONETGUARD_DATA_DIR: &str = r"C:\ProgramData\AutoNetGuard";
+pub const LOG_RETENTION_DAYS: i64 = 14;
+/// 运行中定期清理过期日志的间隔（启动时也会清理一次）。
+pub const LOG_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+/// `ACCESS_ALLOWED_ACE_TYPE` 在 windows-sys 中位于 Win32_System_SystemServices；
+/// 值恒为 0，这里直接内联以少开一个 feature。
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+/// Users 在只读目录中不允许持有的写/删除/改权限位。
+const USERS_WRITE_MASK: u32 = 0x000D_0156;
+const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const PUBLIC_READ_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub interface_id: String,
+    pub wifi_profile: String,
+    #[serde(default = "default_true")]
+    pub reclaim_other_profiles: bool,
+    #[serde(default)]
+    pub ignore_profiles: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_active_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub keep_awake_on_ac: bool,
+    #[serde(default = "default_portal_origin")]
+    pub portal_origin: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_portal_origin() -> String {
+    PORTAL_ORIGIN.to_string()
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        parse_guid(&self.interface_id).context("interface_id 不是有效 GUID")?;
+        if self.wifi_profile.trim().is_empty() {
+            bail!("wifi_profile 不能为空");
+        }
+        if !is_supported_portal_origin(&self.portal_origin) {
+            bail!("portal_origin 仅支持 {PORTAL_ORIGIN}");
+        }
+        Ok(())
+    }
+
+    pub fn to_policy_settings(&self, has_credentials: bool) -> PolicySettings {
+        PolicySettings {
+            enabled: self.enabled,
+            has_credentials,
+            allow_active_disconnect: self.allow_active_disconnect,
+            reclaim_other_profiles: self.reclaim_other_profiles,
+            ignore_profiles: self.ignore_profiles.clone(),
+        }
+    }
+}
+
+/// 写给普通用户只读查看的运行状态快照（不含任何密码、Cookie 或凭据 URL）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub updated_at: DateTime<Utc>,
+    pub state: String,
+    pub detail: String,
+    pub enabled: bool,
+    pub wifi_profile: String,
+    pub wifi_state: String,
+    pub direct_online: bool,
+    /// 探测失败的原因是纯 DNS 解析异常（而非链路/门户问题）。
+    #[serde(default)]
+    pub dns_failure: bool,
+    /// 细粒度外网连通性分类（用于区分纯 DNS、连通性未知、混合异常与传输不可达）。
+    #[serde(default)]
+    pub connectivity: Option<ConnectivityKind>,
+    pub portal_state: String,
+    pub paused_reason: Option<String>,
+    pub submission_pending: bool,
+    pub total_attempts: u32,
+    pub disconnect_attempts: u32,
+    pub last_recovery_seconds: Option<f64>,
+    pub last_recovery_at: Option<DateTime<Utc>>,
+}
+
+/// 从过渡版 AutoNetGuard 保守迁移守卫安全状态的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardMigrationOutcome {
+    /// 旧版安全状态文件不存在，无需迁移。
+    NotNeeded,
+    /// 目标安全状态已包含旧版全部约束，无需写入。
+    AlreadyUpToDate,
+    /// 已将旧版安全暂停/待决/尝试/断线额度保守合并写入目标目录。
+    Migrated(PersistedGuardState),
+    /// 旧版状态文件存在但损坏或不可读：已按失败关闭原则在目标目录落盘安全暂停。
+    BlockedFromCorruptLegacy(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn default_location() -> Self {
+        // `VEYRIX_DATA_DIR` 仅供本地开发/测试使用：release 构建永远使用固定目录，
+        // 避免生产环境的服务与 CLI 被环境变量重定向到非预期路径（尤其是 uninstall --purge）。
+        #[cfg(debug_assertions)]
+        if let Some(value) = std::env::var_os("VEYRIX_DATA_DIR") {
+            let candidate = PathBuf::from(&value);
+            if candidate.is_absolute() && candidate.parent().is_some() {
+                eprintln!(
+                    "[开发模式] 使用 VEYRIX_DATA_DIR={}（release 构建会忽略该变量）",
+                    candidate.display()
+                );
+                return Self { root: candidate };
+            }
+            eprintln!(
+                "[开发模式] 忽略非绝对路径的 VEYRIX_DATA_DIR={}",
+                candidate.display()
+            );
+        }
+        Self {
+            root: PathBuf::from(DEFAULT_DATA_DIR),
+        }
+    }
+
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 是否指向默认生产数据目录（`C:\ProgramData\Veyrix`）。
+    /// 用于限制自动读取宿主机旧目录（`AutoNetGuard`），确保测试临时目录完全隔离。
+    pub fn is_default_production_location(&self) -> bool {
+        paths_equal_ignore_case(&self.root, Path::new(DEFAULT_DATA_DIR))
+    }
+
+    pub fn private_dir(&self) -> PathBuf {
+        self.root.join("private")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.private_dir().join("config.toml")
+    }
+
+    pub fn cred_path(&self) -> PathBuf {
+        self.private_dir().join("credentials.dpapi")
+    }
+
+    pub fn guard_state_path(&self) -> PathBuf {
+        self.private_dir().join("guard_state.json")
+    }
+
+    pub fn reconnect_request_path(&self) -> PathBuf {
+        self.private_dir().join("reconnect.req")
+    }
+
+    pub fn status_path(&self) -> PathBuf {
+        self.root.join("status.json")
+    }
+
+    /// 创建数据目录（不做权限收紧）。仅供已在安全目录内追加文件的路径使用。
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(self.private_dir())?;
+        fs::create_dir_all(self.logs_dir())?;
+        Ok(())
+    }
+
+    /// 创建目录、拒绝重解析点、收紧 ACL 并回读验证。
+    /// 任何写入 `private/`（尤其是凭据）之前必须先通过此检查；任一步失败都拒绝继续。
+    pub fn prepare_private_storage(&self) -> Result<()> {
+        self.ensure_dirs()?;
+        self.assert_no_reparse_points()?;
+        // 收紧目录 ACL 后，普通用户会话将无法再枚举目录，因此先列出现有文件。
+        let existing_files = list_private_files(&self.private_dir())?;
+        set_directory_acl(&self.root, true)?;
+        set_directory_acl(&self.logs_dir(), true)?;
+        set_directory_acl(&self.private_dir(), false)?;
+        verify_directory_acl(&self.root, true)?;
+        verify_directory_acl(&self.logs_dir(), true)?;
+        verify_directory_acl(&self.private_dir(), false)?;
+        // 目录 ACL 不会自动重写已有子文件（升级场景下旧凭据文件可能仍可被普通用户读取），
+        // 因此逐个文件重新收紧并验证。
+        for path in existing_files {
+            apply_sddl(&path, PRIVATE_DIR_SDDL)?;
+            verify_directory_acl(&path, false)?;
+        }
+        Ok(())
+    }
+
+    /// 数据目录及已知子项都不能是符号链接/重解析点，避免 ACL 或删除操作被重定向。
+    fn assert_no_reparse_points(&self) -> Result<()> {
+        for path in [
+            self.root.clone(),
+            self.private_dir(),
+            self.logs_dir(),
+            self.status_path(),
+            self.config_path(),
+            self.cred_path(),
+            self.guard_state_path(),
+            self.reconnect_request_path(),
+        ] {
+            if path_reparse_state(&path)? {
+                bail!("安全拒绝：路径是符号链接/重解析点：{}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_config(&self) -> Result<Option<Config>> {
+        let path = self.config_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("读取配置失败：{}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("解析配置失败：{}", path.display()))?;
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+
+    pub fn save_config(&self, cfg: &Config) -> Result<()> {
+        cfg.validate()?;
+        self.ensure_dirs()?;
+        let text = toml::to_string_pretty(cfg)?;
+        atomic_write(&self.config_path(), text.as_bytes())
+    }
+
+    pub fn save_credentials(&self, creds: &Credentials) -> Result<()> {
+        if creds.username.trim().is_empty() || creds.password.is_empty() {
+            bail!("校园网账号和密码不能为空");
+        }
+        // 凭据落盘前的强制前置条件：目录已创建、路径非重解析点、ACL 已收紧并验证通过。
+        self.prepare_private_storage()?;
+        let mut plain = serde_json::to_vec(creds)?;
+        let res = dpapi_protect_local_machine(&plain);
+        plain.zeroize();
+        let encrypted = res?;
+        atomic_write(&self.cred_path(), &encrypted)
+    }
+
+    pub fn load_credentials(&self) -> Result<Option<Credentials>> {
+        let path = self.cred_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let encrypted =
+            fs::read(&path).with_context(|| format!("读取加密凭据失败：{}", path.display()))?;
+        let mut plain = dpapi_unprotect_local_machine(&encrypted)?;
+        let parsed =
+            serde_json::from_slice::<Credentials>(&plain).context("解密后的凭据 JSON 解析失败");
+        plain.zeroize();
+        Ok(Some(parsed?))
+    }
+
+    pub fn load_guard_state(&self) -> Result<PersistedGuardState> {
+        let path = self.guard_state_path();
+        if !path.exists() {
+            return Ok(PersistedGuardState::default());
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("读取守卫状态失败：{}", path.display()))?;
+        let parsed = serde_json::from_str(&text)
+            .with_context(|| format!("解析守卫状态失败：{}", path.display()))?;
+        Ok(parsed)
+    }
+
+    /// 读取守卫状态；文件存在但损坏时**失败关闭**（返回持久暂停），绝不静默回退到默认态。
+    /// 默认态会丢失“已暂停/待决提交”标记，可能导致重复发送凭据。
+    pub fn load_guard_state_or_block(&self) -> PersistedGuardState {
+        match self.load_guard_state() {
+            Ok(state) => state,
+            Err(err) => {
+                PersistedGuardState::blocked(format!("守卫状态文件损坏，已安全暂停：{err}"))
+            }
+        }
+    }
+
+    pub fn save_guard_state(&self, state: &PersistedGuardState) -> Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(state)?;
+        atomic_write(&self.guard_state_path(), &bytes)
+    }
+
+    /// 从旧版数据目录（如 `C:\ProgramData\AutoNetGuard`）保守迁移守卫安全状态：
+    /// - 保留旧版 `paused_reason`、`submission_pending`、`submission_attempts` 与 `disconnect_attempts`；
+    /// - 旧状态文件损坏或不可读时按失败关闭落盘安全暂停；
+    /// - 绝不因更名或新建目录而重置任何安全状态。
+    pub fn migrate_legacy_guard_state_from(
+        &self,
+        legacy_root: &Path,
+    ) -> Result<GuardMigrationOutcome> {
+        if paths_equal_ignore_case(&self.root, legacy_root) {
+            return Ok(GuardMigrationOutcome::NotNeeded);
+        }
+        let legacy_private = legacy_root.join("private");
+        let legacy_state_path = legacy_private.join("guard_state.json");
+        for path in [
+            legacy_root,
+            legacy_private.as_path(),
+            legacy_state_path.as_path(),
+        ] {
+            if path_is_reparse_point(path)? {
+                bail!(
+                    "安全拒绝：旧版安全状态迁移源路径是符号链接/重解析点：{}",
+                    path.display()
+                );
+            }
+        }
+        if !legacy_state_path.exists() {
+            return Ok(GuardMigrationOutcome::NotNeeded);
+        }
+
+        let current = if self.guard_state_path().exists() {
+            self.load_guard_state_or_block()
+        } else {
+            PersistedGuardState::default()
+        };
+
+        let legacy_store = Store::at(legacy_root);
+        match legacy_store.load_guard_state() {
+            Ok(legacy) => {
+                let merged = current.merge_conservative(&legacy);
+                if self.guard_state_path().exists() && merged == current {
+                    return Ok(GuardMigrationOutcome::AlreadyUpToDate);
+                }
+                self.save_guard_state(&merged)?;
+                Ok(GuardMigrationOutcome::Migrated(merged))
+            }
+            Err(err) => {
+                let reason = format!(
+                    "旧版 AutoNetGuard 守卫状态文件损坏或无法读取（{}），已保守继承安全暂停：{err}",
+                    legacy_state_path.display()
+                );
+                let blocked =
+                    current.merge_conservative(&PersistedGuardState::blocked(reason.clone()));
+                self.save_guard_state(&blocked)?;
+                Ok(GuardMigrationOutcome::BlockedFromCorruptLegacy(reason))
+            }
+        }
+    }
+
+    /// 写入受限的重连委托请求（供管理员 `veyrix reconnect` 通知正在运行的守护者统一执行）。
+    pub fn write_reconnect_request(&self) -> Result<()> {
+        let req_path = self.reconnect_request_path();
+        if path_is_reparse_point(&req_path)? {
+            bail!(
+                "安全拒绝：重连请求路径是符号链接/重解析点：{}",
+                req_path.display()
+            );
+        }
+        self.ensure_dirs()?;
+        let payload = format!("requested_at={}\n", Utc::now().to_rfc3339());
+        atomic_write(&req_path, payload.as_bytes())
+    }
+
+    /// 守护者消费一次待处理重连委托；返回 true 表示存在并已消费。
+    pub fn take_reconnect_request(&self) -> Result<bool> {
+        let req_path = self.reconnect_request_path();
+        if !req_path.exists() {
+            return Ok(false);
+        }
+        if path_is_reparse_point(&req_path)? {
+            bail!(
+                "安全拒绝：重连请求路径是符号链接/重解析点：{}",
+                req_path.display()
+            );
+        }
+        match fs::remove_file(&req_path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                Err(err).with_context(|| format!("消费重连请求失败：{}", req_path.display()))
+            }
+        }
+    }
+
+    pub fn save_status(&self, snapshot: &StatusSnapshot) -> Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(snapshot)?;
+        atomic_write(&self.status_path(), &bytes)
+    }
+
+    pub fn load_status(&self) -> Result<Option<StatusSnapshot>> {
+        let path = self.status_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path)?;
+        Ok(Some(serde_json::from_str(&text)?))
+    }
+
+    pub fn append_log(&self, level: &str, message: &str) {
+        let _ = fs::create_dir_all(self.logs_dir());
+        let now = Local::now();
+        let file_name = format!("veyrix-{}.log", now.format("%Y-%m-%d"));
+        let path = self.logs_dir().join(file_name);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let line = format!(
+                "[{}] [{level}] {message}\n",
+                now.format("%Y-%m-%d %H:%M:%S")
+            );
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn prune_old_logs(&self) {
+        let Ok(entries) = fs::read_dir(self.logs_dir()) else {
+            return;
+        };
+        let cutoff = Local::now().date_naive() - chrono::Duration::days(LOG_RETENTION_DAYS);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(date_part) = name_str
+                .strip_prefix("veyrix-")
+                .and_then(|s| s.strip_suffix(".log"))
+                && let Ok(date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+                && date < cutoff
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    pub fn read_recent_logs(&self, max_lines: usize) -> Result<Vec<String>> {
+        let mut files: Vec<PathBuf> = fs::read_dir(self.logs_dir())
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with("veyrix-") && s.ends_with(".log"))
+            })
+            .collect();
+        files.sort();
+        files.reverse();
+
+        let mut collected = Vec::new();
+        for path in files {
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            for line in content.lines().rev() {
+                collected.push(line.to_string());
+                if collected.len() >= max_lines {
+                    break;
+                }
+            }
+            if collected.len() >= max_lines {
+                break;
+            }
+        }
+        collected.reverse();
+        Ok(collected)
+    }
+
+    /// 删除整个数据目录（`uninstall --purge`）。必须先通过固定目标/所有权/重解析点校验。
+    pub fn purge(&self) -> Result<()> {
+        validate_purge_target(&self.root)?;
+        fs::remove_dir_all(&self.root)
+            .with_context(|| format!("清理数据目录失败：{}", self.root.display()))
+    }
+}
+
+/// 原子写文件（带重试，容忍 Windows Defender / 索引器的短暂文件锁竞争）。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let delays = [50u64, 100, 200];
+    let pid = std::process::id();
+    for attempt in 0..=delays.len() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = PathBuf::from(format!("{}.{pid}.{stamp}.{attempt}.tmp", path.display()));
+        let write_res = (|| -> Result<()> {
+            let mut file = File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            replace_file_win32(&tmp, path)?;
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                if attempt < delays.len() {
+                    thread::sleep(Duration::from_millis(delays[attempt]));
+                } else {
+                    return Err(err).with_context(|| format!("原子写入失败：{}", path.display()));
+                }
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn replace_file_win32(src: &Path, dst: &Path) -> Result<()> {
+    let src_w = to_wide_nul(src.as_os_str());
+    let dst_w = to_wide_nul(dst.as_os_str());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error()).context("MoveFileExW 替换失败")
+    } else {
+        Ok(())
+    }
+}
+
+pub fn dpapi_protect_local_machine(plain: &[u8]) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plain.len()).context("明文过长")?,
+        pbData: plain.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("DPAPI 加密失败");
+    }
+    let result = if output.cbData == 0 || output.pbData.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec()
+    };
+    unsafe {
+        LocalFree(output.pbData.cast());
+    }
+    Ok(result)
+}
+
+pub fn dpapi_unprotect_local_machine(cipher: &[u8]) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(cipher.len()).context("密文过长")?,
+        pbData: cipher.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("DPAPI 解密失败");
+    }
+    let result = if output.cbData == 0 || output.pbData.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec()
+    };
+    // 释放前先清零系统分配的明文缓冲区
+    if !output.pbData.is_null() && output.cbData > 0 {
+        unsafe {
+            ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        }
+    }
+    unsafe {
+        LocalFree(output.pbData.cast());
+    }
+    Ok(result)
+}
+
+/// 为目录设置严格受保护 ACL：
+/// - `public_read = false`：仅 SYSTEM 与 Administrators 完全控制（保护凭据/配置）
+/// - `public_read = true`：SYSTEM/Admins 完全控制，普通 Users 只读与执行
+pub fn set_directory_acl(path: &Path, public_read: bool) -> Result<()> {
+    let sddl = if public_read {
+        PUBLIC_READ_DIR_SDDL
+    } else {
+        PRIVATE_DIR_SDDL
+    };
+    apply_sddl(path, sddl)
+}
+
+fn apply_sddl(path: &Path, sddl: &str) -> Result<()> {
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("解析 SDDL 安全描述符失败");
+    }
+
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted = 0i32;
+    let dacl_ok =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if dacl_ok == 0 || dacl_present == 0 {
+        unsafe {
+            LocalFree(sd);
+        }
+        bail!("无法从 SDDL 提取 DACL");
+    }
+
+    let mut path_w = to_wide_nul(path.as_os_str());
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    unsafe {
+        LocalFree(sd);
+    }
+    if rc != ERROR_SUCCESS {
+        bail!(
+            "SetNamedSecurityInfoW 设置 ACL 失败（{}），错误码 {rc}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// 回读并验证目录 DACL：必须是受保护（不可继承）的 DACL，且只包含预期的受托人。
+/// 这是 `prepare_private_storage` 的最后一道闸门，防止“以为设了 ACL 其实没生效”。
+pub fn verify_directory_acl(path: &Path, public_read: bool) -> Result<()> {
+    let mut path_w = to_wide_nul(path.as_os_str());
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        bail!("读取 ACL 失败（{}），错误码 {rc}", path.display());
+    }
+    let result = (|| -> Result<()> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+            bail!("读取安全描述符控制位失败（{}）", path.display());
+        }
+        if control & SE_DACL_PRESENT == 0 {
+            bail!("安全拒绝：{} 没有 DACL", path.display());
+        }
+        if control & SE_DACL_PROTECTED == 0 {
+            bail!(
+                "安全拒绝：{} 的 DACL 仍可继承，权限未被真正收紧",
+                path.display()
+            );
+        }
+
+        let mut present = 0i32;
+        let mut dacl_ptr: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0i32;
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl_ptr, &mut defaulted) }
+            == 0
+            || present == 0
+        {
+            bail!("安全拒绝：{} 没有可用的 DACL", path.display());
+        }
+
+        let mut size_info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl_ptr,
+                (&mut size_info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            bail!("读取 ACL 条目失败（{}）", path.display());
+        }
+
+        let system_sid = well_known_sid("S-1-5-18")?;
+        let admins_sid = well_known_sid("S-1-5-32-544")?;
+        let users_sid = well_known_sid("S-1-5-32-545")?;
+        let mut has_system = false;
+        let mut has_admins = false;
+
+        for index in 0..size_info.AceCount {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(dacl_ptr, index, &mut ace_ptr) } == 0 {
+                bail!("读取 ACL 条目失败（{}，索引 {index}）", path.display());
+            }
+            let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+            if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                bail!(
+                    "安全拒绝：{} 含非允许类型的 ACE（类型 {}）",
+                    path.display(),
+                    ace.Header.AceType
+                );
+            }
+            let sid: PSID = (&ace.SidStart as *const u32).cast_mut().cast();
+            if unsafe { EqualSid(sid, system_sid.0) } != 0 {
+                has_system = true;
+                require_full_access(ace.Mask, path)?;
+            } else if unsafe { EqualSid(sid, admins_sid.0) } != 0 {
+                has_admins = true;
+                require_full_access(ace.Mask, path)?;
+            } else if public_read && unsafe { EqualSid(sid, users_sid.0) } != 0 {
+                if ace.Mask & USERS_WRITE_MASK != 0 {
+                    bail!(
+                        "安全拒绝：{} 对 Users 授予了写/删除权限（mask=0x{:08X}）",
+                        path.display(),
+                        ace.Mask
+                    );
+                }
+            } else {
+                bail!(
+                    "安全拒绝：{} 的 ACL 授权了非预期主体（未授权的 SID）",
+                    path.display()
+                );
+            }
+        }
+
+        if !has_system || !has_admins {
+            bail!(
+                "安全拒绝：{} 的 ACL 缺少 SYSTEM 或 Administrators 的完全控制授权",
+                path.display()
+            );
+        }
+        Ok(())
+    })();
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+fn well_known_sid(sddl: &str) -> Result<OwnedSid> {
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sid: PSID = ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 {
+        bail!("解析内置 SID 失败：{sddl}");
+    }
+    Ok(OwnedSid(sid))
+}
+
+struct OwnedSid(PSID);
+
+impl Drop for OwnedSid {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+/// `uninstall --purge` 的安全闸门：固定目标、真实路径、非重解析点、目录所有者受信。
+pub fn validate_purge_target(root: &Path) -> Result<()> {
+    if !paths_equal_ignore_case(root, Path::new(DEFAULT_DATA_DIR)) {
+        bail!(
+            "安全拒绝：{0} 不是固定的数据目录 {DEFAULT_DATA_DIR}，不允许执行 --purge。",
+            root.display()
+        );
+    }
+    if !root.exists() {
+        return Ok(());
+    }
+    assert_tree_without_reparse_points(root)?;
+    if !directory_owner_is_privileged(root)? {
+        bail!(
+            "安全拒绝：{} 的所有者不是 SYSTEM 或 Administrators，拒绝递归删除。",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+fn directory_owner_is_privileged(path: &Path) -> Result<bool> {
+    let mut path_w = to_wide_nul(path.as_os_str());
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        bail!("读取目录所有者失败（{}），错误码 {rc}", path.display());
+    }
+    let result = (|| -> Result<bool> {
+        let mut owner: PSID = ptr::null_mut();
+        let mut defaulted = 0i32;
+        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) } == 0
+            || owner.is_null()
+        {
+            bail!("无法解析目录所有者（{}）", path.display());
+        }
+        let system_sid = well_known_sid("S-1-5-18")?;
+        let admins_sid = well_known_sid("S-1-5-32-544")?;
+        Ok(unsafe { EqualSid(owner, system_sid.0) != 0 || EqualSid(owner, admins_sid.0) != 0 })
+    })();
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+/// 路径是否为重解析点；路径不存在返回 false，读取失败则报错（失败关闭）。
+pub fn path_is_reparse_point(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("无法读取路径属性：{}", path.display())),
+    }
+}
+
+fn path_reparse_state(path: &Path) -> Result<bool> {
+    path_is_reparse_point(path)
+}
+
+/// 递归检查整棵目录树，拒绝任何重解析点，避免删除/ACL 被重定向。
+fn assert_tree_without_reparse_points(root: &Path) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(path) = stack.pop() {
+        visited += 1;
+        if visited > 10_000 {
+            bail!(
+                "安全拒绝：数据目录条目过多（{}），请人工核查",
+                root.display()
+            );
+        }
+        if path_reparse_state(&path)? {
+            bail!(
+                "安全拒绝：数据目录包含重解析点（{}），请人工核查后再删除。",
+                path.display()
+            );
+        }
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("读取路径属性失败：{}", path.display()))?;
+        if meta.is_dir() {
+            let entries =
+                fs::read_dir(&path).with_context(|| format!("读取目录失败：{}", path.display()))?;
+            for entry in entries {
+                stack.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_full_access(mask: u32, path: &Path) -> Result<()> {
+    if mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS {
+        bail!(
+            "安全拒绝：{} 的 SYSTEM/Administrators 授权不是完全控制（mask=0x{:08X}）",
+            path.display(),
+            mask
+        );
+    }
+    Ok(())
+}
+
+fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+        return a
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy());
+    };
+    ca.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&cb.as_os_str().to_string_lossy())
+}
+
+#[cfg(test)]
+fn grant_users_full_control_for_cleanup(path: &Path) -> Result<()> {
+    apply_sddl(path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)")
+}
+
+fn list_private_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(files),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取私有目录失败：{}", dir.display()));
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path_reparse_state(&path)? {
+            bail!("安全拒绝：私有目录包含重解析点：{}", path.display());
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn isolated_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("veyrix-test-{tag}-{stamp}"))
+    }
+
+    #[test]
+    fn config_and_dpapi_roundtrip_in_isolated_dir() {
+        let dir = isolated_dir("roundtrip");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+
+        let cfg = Config {
+            enabled: true,
+            interface_id: "12345678-9abc-def0-1234-56789abcdef0".into(),
+            wifi_profile: "CSUST-WiFi".into(),
+            reclaim_other_profiles: true,
+            ignore_profiles: vec!["MyPhone".into()],
+            allow_active_disconnect: true,
+            keep_awake_on_ac: true,
+            portal_origin: PORTAL_ORIGIN.into(),
+        };
+        store.save_config(&cfg).unwrap();
+        let loaded_cfg = store.load_config().unwrap().unwrap();
+        assert_eq!(loaded_cfg.wifi_profile, "CSUST-WiFi");
+        assert!(loaded_cfg.reclaim_other_profiles);
+
+        // DPAPI 往返（不经过 ACL 收紧，确保测试可在非管理员会话下运行）
+        let creds = Credentials {
+            username: "20230001".into(),
+            password: "s3cr3t-password!".into(),
+        };
+        let mut plain = serde_json::to_vec(&creds).unwrap();
+        let encrypted = dpapi_protect_local_machine(&plain).unwrap();
+        plain.zeroize();
+        assert!(!encrypted.windows(16).any(|w| w == b"s3cr3t-password!"));
+
+        let mut decrypted = dpapi_unprotect_local_machine(&encrypted).unwrap();
+        let parsed: Credentials = serde_json::from_slice(&decrypted).unwrap();
+        decrypted.zeroize();
+        assert_eq!(parsed.username, "20230001");
+        assert_eq!(parsed.password, "s3cr3t-password!");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sddl_strings_parse_valid_dacl() {
+        for sddl in [PUBLIC_READ_DIR_SDDL, PRIVATE_DIR_SDDL] {
+            let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "SDDL 解析失败：{sddl} ({})",
+                std::io::Error::last_os_error()
+            );
+            let mut present = 0i32;
+            let mut dacl: *mut ACL = ptr::null_mut();
+            let mut defaulted = 0i32;
+            let dacl_ok =
+                unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+            unsafe { LocalFree(sd) };
+            assert_ne!(dacl_ok, 0);
+            assert_ne!(present, 0);
+        }
+    }
+
+    #[test]
+    fn prepare_private_storage_locks_down_and_verifies_acl() {
+        let dir = isolated_dir("acl");
+        let store = Store::at(&dir);
+
+        // 新建目录继承父目录 ACL：验证必须拒绝。
+        store.ensure_dirs().unwrap();
+        assert!(
+            verify_directory_acl(&store.private_dir(), false).is_err(),
+            "未收紧的目录不应通过 private ACL 验证"
+        );
+
+        store.prepare_private_storage().unwrap();
+        verify_directory_acl(&store.private_dir(), false).unwrap();
+        verify_directory_acl(store.root(), true).unwrap();
+        verify_directory_acl(&store.logs_dir(), true).unwrap();
+
+        // 恢复访问权限以便清理（非管理员会话下，收紧后的目录无法自行删除）。
+        let _ = grant_users_full_control_for_cleanup(&store.private_dir());
+        let _ = grant_users_full_control_for_cleanup(&store.logs_dir());
+        let _ = grant_users_full_control_for_cleanup(store.root());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_guard_state_fails_closed() {
+        let dir = isolated_dir("corrupt");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+        fs::write(store.guard_state_path(), b"{ not valid json").unwrap();
+
+        let state = store.load_guard_state_or_block();
+        assert!(state.paused_reason.is_some());
+        assert!(state.paused_reason.unwrap().contains("损坏"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_guard_rejects_non_fixed_target() {
+        let dir = isolated_dir("purge");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+        let err = validate_purge_target(store.root()).unwrap_err();
+        assert!(err.to_string().contains("固定的数据目录"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixed_data_dir_comparison_is_case_insensitive() {
+        assert!(paths_equal_ignore_case(
+            Path::new(r"c:\programdata\veyrix"),
+            Path::new(DEFAULT_DATA_DIR)
+        ));
+        assert!(!paths_equal_ignore_case(
+            Path::new(r"C:\ProgramData\Veyrix2"),
+            Path::new(DEFAULT_DATA_DIR)
+        ));
+    }
+
+    #[test]
+    fn legacy_guard_state_migration_preserves_pause_pending_and_budgets() {
+        let legacy_dir = isolated_dir("legacy-src");
+        let target_dir = isolated_dir("veyrix-dst");
+        let legacy = Store::at(&legacy_dir);
+        let target = Store::at(&target_dir);
+        legacy.ensure_dirs().unwrap();
+        target.ensure_dirs().unwrap();
+
+        let legacy_state = PersistedGuardState {
+            paused_reason: Some("凭据被拒绝：密码错误".into()),
+            disconnect_attempts: 2,
+            submission_pending: true,
+            submission_attempts: 2,
+        };
+        legacy.save_guard_state(&legacy_state).unwrap();
+
+        let out = target.migrate_legacy_guard_state_from(&legacy_dir).unwrap();
+        assert_eq!(out, GuardMigrationOutcome::Migrated(legacy_state.clone()));
+        assert_eq!(target.load_guard_state().unwrap(), legacy_state);
+
+        // 再次迁移幂等，不重复覆盖也不清空。
+        let second = target.migrate_legacy_guard_state_from(&legacy_dir).unwrap();
+        assert_eq!(second, GuardMigrationOutcome::AlreadyUpToDate);
+
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn corrupt_legacy_guard_state_migrates_as_fail_closed_block() {
+        let legacy_dir = isolated_dir("legacy-corrupt");
+        let target_dir = isolated_dir("veyrix-dst-corrupt");
+        let legacy = Store::at(&legacy_dir);
+        let target = Store::at(&target_dir);
+        legacy.ensure_dirs().unwrap();
+        target.ensure_dirs().unwrap();
+        fs::write(legacy.guard_state_path(), b"{ invalid json").unwrap();
+
+        let out = target.migrate_legacy_guard_state_from(&legacy_dir).unwrap();
+        assert!(matches!(
+            out,
+            GuardMigrationOutcome::BlockedFromCorruptLegacy(_)
+        ));
+        let loaded = target.load_guard_state().unwrap();
+        assert!(loaded.paused_reason.is_some());
+        assert!(loaded.paused_reason.unwrap().contains("损坏"));
+
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn reconnect_request_roundtrip_consumes_once() {
+        let dir = isolated_dir("reconnect-req");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+        assert!(!store.take_reconnect_request().unwrap());
+
+        store.write_reconnect_request().unwrap();
+        assert!(store.take_reconnect_request().unwrap());
+        assert!(!store.take_reconnect_request().unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
