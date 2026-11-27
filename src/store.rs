@@ -33,6 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use zeroize::Zeroize;
 
+use crate::json_out::{CliError, EffectiveConfigSummary, ErrorCode};
 use crate::policy::{LegacyGuardState, LegacyHandoff, PersistedGuardState, PolicySettings};
 use crate::portal::{Credentials, PORTAL_ORIGIN, is_supported_portal_origin};
 use crate::probe::ConnectivityKind;
@@ -63,7 +64,7 @@ const USERS_READ_EXECUTE: u32 = 0x0012_00A9;
 const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const PUBLIC_READ_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -135,6 +136,12 @@ pub struct StatusSnapshot {
     pub disconnect_attempts: u32,
     pub last_recovery_seconds: Option<f64>,
     pub last_recovery_at: Option<DateTime<Utc>>,
+    /// 实验性状态快照 Schema 版本（向后兼容旧版 `status.json`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    /// 投影出的非敏感生效配置摘要（供普通用户只读查询，绝不含凭据/账号/SSID）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_config: Option<EffectiveConfigSummary>,
 }
 
 /// 从过渡版 AutoNetGuard 保守迁移守卫安全状态的结果。
@@ -357,9 +364,14 @@ impl Store {
         }
         let text = fs::read_to_string(&path)
             .with_context(|| format!("读取配置失败：{}", path.display()))?;
-        let cfg: Config =
-            toml::from_str(&text).with_context(|| format!("解析配置失败：{}", path.display()))?;
-        cfg.validate()?;
+        let invalid_config = || {
+            CliError::new(
+                ErrorCode::ConfigInvalid,
+                "磁盘配置无效，请检查配置或重新运行 veyrix setup",
+            )
+        };
+        let cfg: Config = toml::from_str(&text).with_context(invalid_config)?;
+        cfg.validate().with_context(invalid_config)?;
         Ok(Some(cfg))
     }
 
@@ -382,6 +394,13 @@ impl Store {
         plain.zeroize();
         let encrypted = res?;
         atomic_write(&self.cred_path(), &encrypted)
+    }
+
+    /// 仅校验加密凭据文件是否存在且路径安全（绝不解密明文）。
+    pub fn has_credentials(&self) -> Result<bool> {
+        let path = self.cred_path();
+        self.verify_file(&path, false)?;
+        Ok(path.try_exists()?)
     }
 
     pub fn load_credentials(&self) -> Result<Option<Credentials>> {
@@ -723,6 +742,25 @@ impl Store {
         }
     }
 
+    // 与公开快照的 updated_at 配对。CLI 仅在两份记录对齐时确认一致性。
+    pub fn save_running_config(&self, updated_at: DateTime<Utc>, config: &Config) -> Result<()> {
+        let path = self.private_dir().join("running-config.json");
+        self.verify_file(&path, false)?;
+        atomic_write(&path, &serde_json::to_vec(&(updated_at, config))?)
+    }
+
+    pub fn load_running_config(&self, updated_at: DateTime<Utc>) -> Result<Option<Config>> {
+        let path = self.private_dir().join("running-config.json");
+        self.verify_file(&path, false)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let (recorded_at, config): (DateTime<Utc>, Config) = serde_json::from_slice(&bytes)?;
+        Ok((recorded_at == updated_at).then_some(config))
+    }
+
     pub fn save_status(&self, snapshot: &StatusSnapshot) -> Result<()> {
         self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(snapshot)?;
@@ -843,8 +881,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .unwrap_or_default()
             .as_nanos();
         let tmp = PathBuf::from(format!("{}.{pid}.{stamp}.{attempt}.tmp", path.display()));
+        let mut owns_temp = false;
         let write_res = (|| -> Result<()> {
-            let mut file = File::create(&tmp)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            owns_temp = true;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -854,7 +894,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         match write_res {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let _ = fs::remove_file(&tmp);
+                if owns_temp {
+                    let _ = fs::remove_file(&tmp);
+                }
                 if attempt < delays.len() {
                     thread::sleep(Duration::from_millis(delays[attempt]));
                 } else {
@@ -1043,7 +1085,8 @@ pub fn verify_object_acl(path: &Path, public_read: bool, require_protected: bool
         )
     };
     if rc != ERROR_SUCCESS {
-        bail!("读取 ACL 失败（{}），错误码 {rc}", path.display());
+        return Err(io::Error::from_raw_os_error(rc as i32))
+            .with_context(|| format!("读取 ACL 失败（{}），错误码 {rc}", path.display()));
     }
     let result = (|| -> Result<()> {
         let mut control = 0u16;
@@ -1205,7 +1248,8 @@ fn directory_owner_is_privileged(path: &Path) -> Result<bool> {
         )
     };
     if rc != ERROR_SUCCESS {
-        bail!("读取目录所有者失败（{}），错误码 {rc}", path.display());
+        return Err(io::Error::from_raw_os_error(rc as i32))
+            .with_context(|| format!("读取目录所有者失败（{}），错误码 {rc}", path.display()));
     }
     let result = (|| -> Result<bool> {
         let mut owner: PSID = ptr::null_mut();

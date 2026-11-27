@@ -38,7 +38,7 @@ pub const DISPLAY_NAME: &str = "Veyrix 校园网自愈守护";
 pub const SERVICE_DESCRIPTION: &str =
     "Veyrix — Quietly resilient. 自动重连主校园 Wi-Fi 并维持 CSUST Dr.COM 认证（不重置网卡）。";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScmState {
     NotInstalled,
     Running,

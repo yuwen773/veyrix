@@ -13,6 +13,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::interlock::{self, GuardianLease, InstallLease};
+use crate::json_out::{EXPERIMENTAL_SCHEMA_VERSION, EffectiveConfigSummary};
 use crate::net::{DirectHttpClient, HttpTransport};
 use crate::policy::{Observation, RecoveryAction, RecoveryPolicy};
 use crate::portal::{self, LoginOutcome, PortalState};
@@ -278,46 +279,57 @@ impl MonitorEngine {
         let cfg = match self.store.load_config() {
             Ok(Some(c)) => c,
             Ok(None) => {
-                self.publish(StatusSnapshot {
-                    updated_at: Utc::now(),
-                    state: "等待配置".into(),
-                    detail: "请先以管理员运行 veyrix setup 配置主校园 Wi-Fi 与账号密码。".into(),
-                    enabled: false,
-                    wifi_profile: String::new(),
-                    wifi_state: "未配置".into(),
-                    direct_online: false,
-                    dns_failure: false,
-                    connectivity: None,
-                    portal_state: "未检测".into(),
-                    paused_reason: self.policy.paused_reason.clone(),
-                    submission_pending: self.policy.is_submission_pending(),
-                    total_attempts: 0,
-                    disconnect_attempts: self.policy.disconnect_attempts,
-                    last_recovery_seconds: self.last_recovery_seconds,
-                    last_recovery_at: self.last_recovery_at,
-                });
+                self.publish(
+                    StatusSnapshot {
+                        updated_at: Utc::now(),
+                        state: "等待配置".into(),
+                        detail: "请先以管理员运行 veyrix setup 配置主校园 Wi-Fi 与账号密码。"
+                            .into(),
+                        enabled: false,
+                        wifi_profile: String::new(),
+                        wifi_state: "未配置".into(),
+                        direct_online: false,
+                        dns_failure: false,
+                        connectivity: None,
+                        portal_state: "未检测".into(),
+                        paused_reason: self.policy.paused_reason.clone(),
+                        submission_pending: self.policy.is_submission_pending(),
+                        total_attempts: 0,
+                        disconnect_attempts: self.policy.disconnect_attempts,
+                        last_recovery_seconds: self.last_recovery_seconds,
+                        last_recovery_at: self.last_recovery_at,
+                        schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
+                        effective_config: None,
+                    },
+                    None,
+                );
                 return false;
             }
             Err(err) => {
                 self.log_if_changed("ERROR", &format!("读取配置失败：{err:#}"));
-                self.publish(StatusSnapshot {
-                    updated_at: Utc::now(),
-                    state: "配置异常".into(),
-                    detail: format!("读取配置失败：{err}"),
-                    enabled: false,
-                    wifi_profile: String::new(),
-                    wifi_state: "未知".into(),
-                    direct_online: false,
-                    dns_failure: self.last_connectivity == Some(ConnectivityKind::DnsFailure),
-                    connectivity: self.last_connectivity,
-                    portal_state: "未检测".into(),
-                    paused_reason: self.policy.paused_reason.clone(),
-                    submission_pending: self.policy.is_submission_pending(),
-                    total_attempts: self.policy.total_attempts,
-                    disconnect_attempts: self.policy.disconnect_attempts,
-                    last_recovery_seconds: self.last_recovery_seconds,
-                    last_recovery_at: self.last_recovery_at,
-                });
+                self.publish(
+                    StatusSnapshot {
+                        updated_at: Utc::now(),
+                        state: "配置异常".into(),
+                        detail: format!("读取配置失败：{err}"),
+                        enabled: false,
+                        wifi_profile: String::new(),
+                        wifi_state: "未知".into(),
+                        direct_online: false,
+                        dns_failure: self.last_connectivity == Some(ConnectivityKind::DnsFailure),
+                        connectivity: self.last_connectivity,
+                        portal_state: "未检测".into(),
+                        paused_reason: self.policy.paused_reason.clone(),
+                        submission_pending: self.policy.is_submission_pending(),
+                        total_attempts: self.policy.total_attempts,
+                        disconnect_attempts: self.policy.disconnect_attempts,
+                        last_recovery_seconds: self.last_recovery_seconds,
+                        last_recovery_at: self.last_recovery_at,
+                        schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
+                        effective_config: None,
+                    },
+                    None,
+                );
                 return false;
             }
         };
@@ -352,24 +364,30 @@ impl MonitorEngine {
             Err(err) => {
                 self.http = None;
                 self.log_if_changed("ERROR", &format!("读取 Wi-Fi 状态失败：{err:#}"));
-                self.publish(StatusSnapshot {
-                    updated_at: Utc::now(),
-                    state: "检测异常".into(),
-                    detail: format!("读取 Wi-Fi 失败：{err}"),
-                    enabled: cfg.enabled,
-                    wifi_profile: cfg.wifi_profile,
-                    wifi_state: "读取失败".into(),
-                    direct_online: false,
-                    dns_failure: self.last_connectivity == Some(ConnectivityKind::DnsFailure),
-                    connectivity: self.last_connectivity,
-                    portal_state: "未检测".into(),
-                    paused_reason: self.policy.paused_reason.clone(),
-                    submission_pending: self.policy.is_submission_pending(),
-                    total_attempts: self.policy.total_attempts,
-                    disconnect_attempts: self.policy.disconnect_attempts,
-                    last_recovery_seconds: self.last_recovery_seconds,
-                    last_recovery_at: self.last_recovery_at,
-                });
+                let effective_config = EffectiveConfigSummary::from_config(&cfg, creds.is_some());
+                self.publish(
+                    StatusSnapshot {
+                        updated_at: Utc::now(),
+                        state: "检测异常".into(),
+                        detail: format!("读取 Wi-Fi 失败：{err}"),
+                        enabled: cfg.enabled,
+                        wifi_profile: cfg.wifi_profile.clone(),
+                        wifi_state: "读取失败".into(),
+                        direct_online: false,
+                        dns_failure: self.last_connectivity == Some(ConnectivityKind::DnsFailure),
+                        connectivity: self.last_connectivity,
+                        portal_state: "未检测".into(),
+                        paused_reason: self.policy.paused_reason.clone(),
+                        submission_pending: self.policy.is_submission_pending(),
+                        total_attempts: self.policy.total_attempts,
+                        disconnect_attempts: self.policy.disconnect_attempts,
+                        last_recovery_seconds: self.last_recovery_seconds,
+                        last_recovery_at: self.last_recovery_at,
+                        schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
+                        effective_config: Some(effective_config),
+                    },
+                    Some(&cfg),
+                );
                 return cfg.enabled && cfg.keep_awake_on_ac;
             }
         };
@@ -645,24 +663,30 @@ impl MonitorEngine {
             ),
         );
 
-        self.publish(StatusSnapshot {
-            updated_at: Utc::now(),
-            state: state_label.into(),
-            detail,
-            enabled: cfg.enabled,
-            wifi_profile: cfg.wifi_profile,
-            wifi_state: link.state.label(),
-            direct_online,
-            dns_failure: connectivity == ConnectivityKind::DnsFailure,
-            connectivity: Some(connectivity),
-            portal_state: portal_state.label().into(),
-            paused_reason: self.policy.paused_reason.clone(),
-            submission_pending: self.policy.is_submission_pending(),
-            total_attempts: self.policy.total_attempts,
-            disconnect_attempts: self.policy.disconnect_attempts,
-            last_recovery_seconds: self.last_recovery_seconds,
-            last_recovery_at: self.last_recovery_at,
-        });
+        let effective_config = EffectiveConfigSummary::from_config(&cfg, creds.is_some());
+        self.publish(
+            StatusSnapshot {
+                updated_at: Utc::now(),
+                state: state_label.into(),
+                detail,
+                enabled: cfg.enabled,
+                wifi_profile: cfg.wifi_profile.clone(),
+                wifi_state: link.state.label(),
+                direct_online,
+                dns_failure: connectivity == ConnectivityKind::DnsFailure,
+                connectivity: Some(connectivity),
+                portal_state: portal_state.label().into(),
+                paused_reason: self.policy.paused_reason.clone(),
+                submission_pending: self.policy.is_submission_pending(),
+                total_attempts: self.policy.total_attempts,
+                disconnect_attempts: self.policy.disconnect_attempts,
+                last_recovery_seconds: self.last_recovery_seconds,
+                last_recovery_at: self.last_recovery_at,
+                schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
+                effective_config: Some(effective_config),
+            },
+            Some(&cfg),
+        );
 
         cfg.enabled && cfg.keep_awake_on_ac
     }
@@ -799,24 +823,32 @@ impl MonitorEngine {
     }
 
     fn publish_conflict(&mut self, cfg: &crate::store::Config, reason: String) {
-        self.publish(StatusSnapshot {
-            updated_at: Utc::now(),
-            state: "旧服务冲突".into(),
-            detail: format!("检测到{reason}；为避免两个守护者争抢 Wi-Fi，本进程已停止网络操作。"),
-            enabled: cfg.enabled,
-            wifi_profile: cfg.wifi_profile.clone(),
-            wifi_state: "未检测".into(),
-            direct_online: false,
-            dns_failure: false,
-            connectivity: None,
-            portal_state: "未检测".into(),
-            paused_reason: self.policy.paused_reason.clone(),
-            submission_pending: self.policy.is_submission_pending(),
-            total_attempts: self.policy.total_attempts,
-            disconnect_attempts: self.policy.disconnect_attempts,
-            last_recovery_seconds: self.last_recovery_seconds,
-            last_recovery_at: self.last_recovery_at,
-        });
+        let has_creds = self.store.has_credentials().unwrap_or(false);
+        self.publish(
+            StatusSnapshot {
+                updated_at: Utc::now(),
+                state: "旧服务冲突".into(),
+                detail: format!(
+                    "检测到{reason}；为避免两个守护者争抢 Wi-Fi，本进程已停止网络操作。"
+                ),
+                enabled: cfg.enabled,
+                wifi_profile: cfg.wifi_profile.clone(),
+                wifi_state: "未检测".into(),
+                direct_online: false,
+                dns_failure: false,
+                connectivity: None,
+                portal_state: "未检测".into(),
+                paused_reason: self.policy.paused_reason.clone(),
+                submission_pending: self.policy.is_submission_pending(),
+                total_attempts: self.policy.total_attempts,
+                disconnect_attempts: self.policy.disconnect_attempts,
+                last_recovery_seconds: self.last_recovery_seconds,
+                last_recovery_at: self.last_recovery_at,
+                schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
+                effective_config: Some(EffectiveConfigSummary::from_config(cfg, has_creds)),
+            },
+            Some(cfg),
+        );
     }
 
     fn ensure_http_client(&mut self, link: &WifiLink) {
@@ -845,7 +877,11 @@ impl MonitorEngine {
         }
     }
 
-    fn publish(&mut self, snap: StatusSnapshot) {
+    fn publish(&mut self, snap: StatusSnapshot, config: Option<&crate::store::Config>) {
+        if let Some(cfg) = config {
+            // 若有任一份快照写入失败，时间戳无法配对，config show 会返回 null。
+            let _ = self.store.save_running_config(snap.updated_at, cfg);
+        }
         let _ = self.store.save_status(&snap);
         self.last_snapshot = Some(snap);
     }
@@ -1225,6 +1261,11 @@ mod tests {
         engine.tick(t0 + Duration::from_millis(800));
         assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
         assert!(store.read_reconnect_reply(&request).unwrap().unwrap().0);
+        let status = store.load_status().unwrap().unwrap();
+        assert_eq!(
+            store.load_running_config(status.updated_at).unwrap(),
+            store.load_config().unwrap()
+        );
         drop(consumer);
         assert!(!store.reconnect_request_path().exists());
 

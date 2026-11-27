@@ -210,7 +210,7 @@ impl InstallLease {
             MutexAcquireError::AlreadyHeld => {
                 anyhow::anyhow!("已有另一个 `veyrix install` 正在执行，拒绝并发安装/升级。")
             }
-            other => anyhow::anyhow!("获取安装互斥锁失败：{other}"),
+            other => anyhow::Error::new(other).context("获取安装互斥锁失败"),
         })?;
         Ok(Self { _mutex: mutex })
     }
