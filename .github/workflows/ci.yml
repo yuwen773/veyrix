@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msvc-verify:
+    name: Verify (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify pinned rust-toolchain.toml and active toolchain
+        run: |
+          if (-not (Test-Path "rust-toolchain.toml")) {
+            throw "Missing required rust-toolchain.toml at repository root (see docs/RELEASE_SPEC.md)."
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
+          ./.github/scripts/Set-MsvcResourceCompiler.ps1
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-pc-windows-msvc --locked
+
+      - name: Double clean Release build & verify raw SHA-256 reproducibility
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/ci-msvc-a
+          cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/ci-msvc-b
+
+          $exeA = "target/ci-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe"
+          $exeB = "target/ci-msvc-b/x86_64-pc-windows-msvc/release/veyrix.exe"
+          $hashA = (Get-FileHash -Algorithm SHA256 $exeA).Hash.ToLowerInvariant()
+          $hashB = (Get-FileHash -Algorithm SHA256 $exeB).Hash.ToLowerInvariant()
+          Write-Host "MSVC build A SHA-256: $hashA"
+          Write-Host "MSVC build B SHA-256: $hashB"
+          if ($hashA -ne $hashB) {
+            throw "Deterministic MSVC Release build failed: raw SHA-256 mismatch ($hashA != $hashB)."
+          }
+
+      - name: Verify embedded VERSIONINFO and CLI version
+        run: ./.github/scripts/Test-ReleaseBinary.ps1 -Path target/ci-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe
+
+  gnu-verify:
+    name: Verify (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup GNU Rust target and MinGW binutils
+        run: |
+          if (-not (Test-Path "rust-toolchain.toml")) {
+            throw "Missing required rust-toolchain.toml at repository root (see docs/RELEASE_SPEC.md)."
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup target add x86_64-pc-windows-gnu
+          if (Test-Path "C:\msys64\mingw64\bin") {
+            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          rustc -Vv
+
+      - name: Verify GNU compiler and resource compiler availability
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gcc --version
+          $windres = Get-Command windres -ErrorAction Stop
+          Write-Host "Using windres: $($windres.Source)"
+          & $windres.Source --version
+
+      - name: Run Clippy (GNU target, deny warnings)
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
+
+      - name: Run unit tests (GNU target)
+        run: cargo test --target x86_64-pc-windows-gnu --locked
+
+      - name: Double clean Release build (GNU target) & verify raw SHA-256 reproducibility
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --target x86_64-pc-windows-gnu --locked --target-dir target/ci-gnu-a
+          cargo build --release --target x86_64-pc-windows-gnu --locked --target-dir target/ci-gnu-b
+
+          $exeA = "target/ci-gnu-a/x86_64-pc-windows-gnu/release/veyrix.exe"
+          $exeB = "target/ci-gnu-b/x86_64-pc-windows-gnu/release/veyrix.exe"
+          $hashA = (Get-FileHash -Algorithm SHA256 $exeA).Hash.ToLowerInvariant()
+          $hashB = (Get-FileHash -Algorithm SHA256 $exeB).Hash.ToLowerInvariant()
+          Write-Host "GNU build A SHA-256: $hashA"
+          Write-Host "GNU build B SHA-256: $hashB"
+          if ($hashA -ne $hashB) {
+            throw "Deterministic GNU Release build failed: raw SHA-256 mismatch ($hashA != $hashB)."
+          }
+
+      - name: Verify embedded VERSIONINFO and CLI version (GNU target)
+        run: ./.github/scripts/Test-ReleaseBinary.ps1 -Path target/ci-gnu-a/x86_64-pc-windows-gnu/release/veyrix.exe
