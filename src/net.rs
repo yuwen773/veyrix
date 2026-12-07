@@ -136,6 +136,15 @@ impl DnsBackoff {
 pub(crate) trait DnsBackends {
     fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration)
     -> Result<Vec<Ipv4Addr>, String>;
+    /// 仅用于校园域名在绑定网卡 UDP:53 被 TUN/WFP 拦截时的受限回退（仍只查询网卡配置的校园 DNS）。
+    fn udp_unbound(
+        &self,
+        _host: &str,
+        _server: Ipv4Addr,
+        _timeout: Duration,
+    ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+        None
+    }
     fn system(&self, host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>>;
     fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError>;
 }
@@ -186,6 +195,29 @@ pub(crate) fn resolve_with_tiers(
         }
     }
 
+    // 校园域名的物理网卡直发 UDP:53 若被 TUN 的 WFP 规则拦截，仍仅向网卡配置的校园 DNS
+    // 发起未绑定 UDP 回退（绝不走系统全局解析或公网 DoH）；响应仍过滤 Fake-IP，后续 TCP/TLS
+    // 仍强制绑定物理 Wi-Fi 网卡。
+    if local_only && !udp_servers.is_empty() {
+        for &dns in udp_servers.iter().take(2) {
+            let Ok(remaining) = remaining_until(deadline) else {
+                break;
+            };
+            let query_timeout = remaining.min(DNS_QUERY_TIMEOUT);
+            match backends.udp_unbound(host, dns, query_timeout) {
+                Some(Ok(addrs)) if !addrs.is_empty() && Instant::now() < deadline => {
+                    return TierOutcome {
+                        result: Ok(addrs),
+                        udp_failed: false,
+                    };
+                }
+                Some(Ok(_)) => last_err = format!("DNS {dns}（未绑定回退）返回空地址列表"),
+                Some(Err(e)) => last_err = format!("DNS {dns}（未绑定回退）: {e}"),
+                None => {}
+            }
+        }
+    }
+
     if !local_only
         && let Ok(remaining) = remaining_until(deadline)
         && let Some(addrs) = backends.system(host, (remaining / 2).min(DNS_QUERY_TIMEOUT))
@@ -225,7 +257,16 @@ impl DnsBackends for DirectHttpClient {
         server: Ipv4Addr,
         timeout: Duration,
     ) -> Result<Vec<Ipv4Addr>, String> {
-        self.query_dns_server(host, server, timeout)
+        self.query_dns_server(host, server, timeout, true)
+    }
+
+    fn udp_unbound(
+        &self,
+        host: &str,
+        server: Ipv4Addr,
+        timeout: Duration,
+    ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+        Some(self.query_dns_server(host, server, timeout, false))
     }
 
     fn system(&self, host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>> {
@@ -337,11 +378,14 @@ impl DirectHttpClient {
         host: &str,
         dns_server: Ipv4Addr,
         timeout: Duration,
+        pinned: bool,
     ) -> Result<Vec<Ipv4Addr>, String> {
         let deadline = Instant::now() + timeout;
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| e.to_string())?;
-        pin_socket_v4(&sock, self.if_index, self.local_ip).map_err(|e| e.to_string())?;
+        if pinned {
+            pin_socket_v4(&sock, self.if_index, self.local_ip).map_err(|e| e.to_string())?;
+        }
         let udp: UdpSocket = sock.into();
         udp.set_write_timeout(Some(timeout))
             .map_err(|e| e.to_string())?;
@@ -1038,7 +1082,7 @@ pub fn parse_dns_a_response(
 
     let mut result = Vec::new();
     for (owner, ip) in a_records {
-        if allowed.contains(&owner) && !result.contains(&ip) {
+        if allowed.contains(&owner) && is_usable_resolved_ipv4(ip) && !result.contains(&ip) {
             result.push(ip);
         }
     }
@@ -1200,9 +1244,11 @@ mod tests {
 
     struct FakeDns {
         udp: Result<Vec<Ipv4Addr>, String>,
+        udp_unbound: Option<Result<Vec<Ipv4Addr>, String>>,
         system: Option<Vec<Ipv4Addr>>,
         doh: Result<Vec<Ipv4Addr>, TransportError>,
         udp_calls: std::sync::atomic::AtomicU32,
+        udp_unbound_calls: std::sync::atomic::AtomicU32,
         system_calls: std::sync::atomic::AtomicU32,
         doh_calls: std::sync::atomic::AtomicU32,
     }
@@ -1215,12 +1261,19 @@ mod tests {
         ) -> Self {
             Self {
                 udp,
+                udp_unbound: None,
                 system,
                 doh,
                 udp_calls: std::sync::atomic::AtomicU32::new(0),
+                udp_unbound_calls: std::sync::atomic::AtomicU32::new(0),
                 system_calls: std::sync::atomic::AtomicU32::new(0),
                 doh_calls: std::sync::atomic::AtomicU32::new(0),
             }
+        }
+
+        fn with_udp_unbound(mut self, result: Result<Vec<Ipv4Addr>, String>) -> Self {
+            self.udp_unbound = Some(result);
+            self
         }
 
         fn calls(&self) -> (u32, u32, u32) {
@@ -1229,6 +1282,11 @@ mod tests {
                 self.system_calls.load(std::sync::atomic::Ordering::SeqCst),
                 self.doh_calls.load(std::sync::atomic::Ordering::SeqCst),
             )
+        }
+
+        fn unbound_calls(&self) -> u32 {
+            self.udp_unbound_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -1242,6 +1300,19 @@ mod tests {
             self.udp_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.udp.clone()
+        }
+
+        fn udp_unbound(
+            &self,
+            _host: &str,
+            _server: Ipv4Addr,
+            _timeout: Duration,
+        ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+            self.udp_unbound.as_ref().map(|res| {
+                self.udp_unbound_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                res.clone()
+            })
         }
 
         fn system(&self, _host: &str, _budget: Duration) -> Option<Vec<Ipv4Addr>> {
@@ -1401,6 +1472,90 @@ mod tests {
             "campus failure cannot update public backoff"
         );
         assert_eq!(backend.calls(), (1, 0, 0));
+    }
+
+    #[test]
+    fn campus_lookup_falls_back_to_unbound_wifi_dns_without_system_or_doh() {
+        let campus_ip = vec![Ipv4Addr::new(192, 168, 7, 221)];
+        let backend = FakeDns::new(
+            Err("WFP blocked pinned UDP:53".into()),
+            Some(vec![Ipv4Addr::new(10, 0, 0, 4)]),
+            Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
+        )
+        .with_udp_unbound(Ok(campus_ip.clone()));
+        let outcome = resolve_with_tiers(
+            &backend,
+            "login.csust.edu.cn",
+            tier_deadline(),
+            true,
+            &[Ipv4Addr::new(10, 255, 255, 25)],
+        );
+        assert_eq!(outcome.result.unwrap(), campus_ip);
+        assert!(!outcome.udp_failed);
+        assert_eq!(backend.calls(), (1, 0, 0));
+        assert_eq!(backend.unbound_calls(), 1);
+    }
+
+    #[test]
+    fn campus_lookup_skips_unbound_fallback_when_pinned_udp_succeeds() {
+        let campus_ip = vec![Ipv4Addr::new(192, 168, 7, 221)];
+        let backend = FakeDns::new(
+            Ok(campus_ip.clone()),
+            Some(vec![Ipv4Addr::new(10, 0, 0, 4)]),
+            Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
+        )
+        .with_udp_unbound(Ok(vec![Ipv4Addr::new(192, 168, 7, 222)]));
+        let outcome = resolve_with_tiers(
+            &backend,
+            "login.csust.edu.cn",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(10, 255, 255, 25)],
+        );
+        assert_eq!(outcome.result.unwrap(), campus_ip);
+        assert_eq!(backend.calls(), (1, 0, 0));
+        assert_eq!(backend.unbound_calls(), 0);
+    }
+
+    #[test]
+    fn public_lookup_never_uses_unbound_udp_fallback() {
+        let doh_ip = vec![Ipv4Addr::new(23, 48, 202, 98)];
+        let backend = FakeDns::new(Err("blocked".into()), None, Ok(doh_ip.clone()))
+            .with_udp_unbound(Ok(vec![Ipv4Addr::new(183, 2, 172, 177)]));
+        let outcome = resolve_with_tiers(
+            &backend,
+            "www.microsoft.com",
+            tier_deadline(),
+            false,
+            &[Ipv4Addr::new(10, 255, 255, 25)],
+        );
+        assert_eq!(outcome.result.unwrap(), doh_ip);
+        assert_eq!(backend.calls(), (1, 1, 1));
+        assert_eq!(backend.unbound_calls(), 0);
+    }
+
+    #[test]
+    fn dns_a_response_filters_fake_ip_and_loopback() {
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&[
+            0x23, 0x45, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        resp.extend_from_slice(&[5]);
+        resp.extend_from_slice(b"login");
+        resp.extend_from_slice(&[5]);
+        resp.extend_from_slice(b"csust");
+        resp.extend_from_slice(&[3]);
+        resp.extend_from_slice(b"edu");
+        resp.extend_from_slice(&[2]);
+        resp.extend_from_slice(b"cn");
+        resp.extend_from_slice(&[0, 0, 1, 0, 1]);
+        // Answer 1: 198.18.0.4 (Fake-IP)
+        resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 4]);
+        // Answer 2: 127.0.0.1 (Loopback)
+        resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+
+        let addrs = parse_dns_a_response(&resp, 0x2345, "login.csust.edu.cn").unwrap();
+        assert!(addrs.is_empty(), "Fake-IP 与回环地址必须被过滤");
     }
 
     #[test]

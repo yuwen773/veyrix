@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  release-windows-msvc:
+    name: Build & Publish Release (x86_64-pc-windows-msvc)
+    needs: verify
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify toolchain and Tag vs Cargo.toml version alignment
+        id: meta
+        run: |
+          if (-not (Test-Path "rust-toolchain.toml")) {
+            throw "Missing required rust-toolchain.toml at repository root (see docs/RELEASE_SPEC.md)."
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup show active-toolchain
+          rustc -Vv
+          ./.github/scripts/Set-MsvcResourceCompiler.ps1
+
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith("v")) {
+            throw "Release tag must start with 'v': $tag"
+          }
+          $tagVer = $tag.Substring(1)
+
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          if ($cargoToml -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml."
+          }
+          $pkgVer = $Matches[1]
+          if ($tagVer -cne $pkgVer) {
+            throw "Tag version ($tagVer) does not match Cargo.toml version ($pkgVer)."
+          }
+
+          $isPrerelease = if (($tagVer -split '\+')[0].Contains("-")) { "true" } else { "false" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Validated release tag=$tag version=$pkgVer prerelease=$isPrerelease"
+
+      - name: Verify clean checkout and complete brand inventory
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (git status --porcelain=v1 --untracked-files=all) {
+            throw "Release requires a clean worktree."
+          }
+          $required = Get-Content -LiteralPath ".github/release-brand-assets.txt"
+          $trackedBrand = @(git ls-files -- assets/brand)
+          $expectedBrand = @($required | Where-Object { $_.StartsWith("assets/brand/") })
+          if (-not $expectedBrand -or -not $trackedBrand -or (Compare-Object $expectedBrand $trackedBrand)) {
+            throw "Tracked assets/brand inventory differs from .github/release-brand-assets.txt."
+          }
+          foreach ($path in $required) {
+            $asset = Get-Item -LiteralPath $path
+            if ($asset.PSIsContainer -or $asset.Length -eq 0 -or ($asset.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Invalid release asset: $path"
+            }
+          }
+
+      - name: Double clean Release build & assert raw SHA-256 identity
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/rel-msvc-a
+          cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/rel-msvc-b
+
+          $exeA = "target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe"
+          $exeB = "target/rel-msvc-b/x86_64-pc-windows-msvc/release/veyrix.exe"
+          $hashA = (Get-FileHash -Algorithm SHA256 $exeA).Hash.ToLowerInvariant()
+          $hashB = (Get-FileHash -Algorithm SHA256 $exeB).Hash.ToLowerInvariant()
+          Write-Host "Release build A SHA-256: $hashA"
+          Write-Host "Release build B SHA-256: $hashB"
+          if ($hashA -ne $hashB) {
+            throw "Release aborted: deterministic double-build SHA-256 mismatch ($hashA != $hashB)."
+          }
+
+      - name: Verify embedded VERSIONINFO and CLI version
+        run: ./.github/scripts/Test-ReleaseBinary.ps1 -Path target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe
+
+      - name: Package artifacts and generate download checksums
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $exeSrc = (Resolve-Path "target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe").Path
+          $dist = Join-Path $env:RUNNER_TEMP "veyrix-release-$env:GITHUB_RUN_ATTEMPT"
+          $stageDir = Join-Path $dist "stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item $exeSrc (Join-Path $stageDir "veyrix.exe")
+          Copy-Item "README.md" (Join-Path $stageDir "README.md")
+          Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE")
+
+          $exeName = "veyrix-$($env:TAG)-x86_64-pc-windows-msvc.exe"
+          $zipName = "veyrix-$($env:TAG)-x86_64-pc-windows-msvc.zip"
+          $exeOut = Join-Path $dist $exeName
+          $zipOut = Join-Path $dist $zipName
+
+          Copy-Item $exeSrc $exeOut
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipOut -Force
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 $exeOut).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipOut).Hash.ToLowerInvariant()
+
+          $sums = @(
+            "$exeHash  $exeName"
+            "$zipHash  $zipName"
+          ) -join "`n"
+          $sumsOut = Join-Path $dist "SHA256SUMS.txt"
+          Set-Content -LiteralPath $sumsOut -Value ($sums + "`n") -NoNewline -Encoding utf8
+          Get-Content -LiteralPath $sumsOut
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (git status --porcelain=v1 --untracked-files=all) {
+            throw "Worktree changed during release verification."
+          }
+          $dist = Join-Path $env:RUNNER_TEMP "veyrix-release-$env:GITHUB_RUN_ATTEMPT"
+          $exeOut = Join-Path $dist "veyrix-$($env:TAG)-x86_64-pc-windows-msvc.exe"
+          $zipOut = Join-Path $dist "veyrix-$($env:TAG)-x86_64-pc-windows-msvc.zip"
+          $sumsOut = Join-Path $dist "SHA256SUMS.txt"
+
+          $ghArgs = @(
+            "release", "create", $env:TAG,
+            $zipOut, $exeOut, $sumsOut,
+            "--title", "Veyrix $($env:TAG)",
+            "--verify-tag"
+          )
+          $notes = Join-Path "docs/releases" "$($env:TAG).md"
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            $ghArgs += @("--notes-file", $notes)
+          } else {
+            $ghArgs += "--generate-notes"
+          }
+          if ($env:PRERELEASE -eq "true") {
+            $ghArgs += "--prerelease"
+          }
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
