@@ -10,3 +10,5 @@
 
 /desktop/src-tauri/payload/
 /desktop/dist-csp/
+/site/node_modules/
+/site/dist/
