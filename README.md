@@ -22,6 +22,12 @@
 
 ---
 
+## 桌面应用
+
+桌面端需要 Windows x64 和 Microsoft Edge WebView2 Runtime。安装包使用当前用户安装模式，便携版解压后运行 `veyrix-desktop.exe`。首次启用时选择已保存且对所有用户可用的校园 Wi-Fi，填写校园网账号密码后批准系统授权。关闭窗口后可以从托盘再次打开。后台服务使用独立的原生核心并由 Windows 服务管理器启动。
+
+在 MSVC 开发环境中运行 `npm ci --prefix desktop` 与 `npm run --prefix desktop verify` 可验证前端。使用 `desktop/scripts/package-release.ps1` 并传入已校验的 MSVC 核心产物，可构建当前用户 NSIS 安装包和便携 ZIP。候选验证与隔离实机验收记录见 [v0.4 实施验证](docs/V0.4_VALIDATION.md)。
+
 ## 1. 运行要求
 
 | 项目 | 要求 |
@@ -166,6 +172,10 @@
 | `logs\veyrix-YYYY-MM-DD.log` | 按日滚动日志（保留 14 天；启动时 + 运行期每 6 小时清理） |
 
 ---
+
+### 恢复历史
+
+Windows 服务将恢复过程与结构化步骤写入私有的 SQLite 数据库。数据库与日志均由后台服务维护。恢复历史保留最近 14 个本地自然日，界面查询走独立的本机只读通道。普通卸载保留历史，`uninstall --purge` 在既有固定路径和权限校验通过后删除历史文件。参阅 [恢复历史契约](docs/RECOVERY_HISTORY_CONTRACT.md)。
 
 ## 8. 安装、升级、回滚与从 AutoNetGuard 切换
 

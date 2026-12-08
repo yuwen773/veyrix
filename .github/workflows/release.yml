@@ -99,10 +99,20 @@ jobs:
       - name: Verify embedded VERSIONINFO and CLI version
         run: ./.github/scripts/Test-ReleaseBinary.ps1 -Path target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci --prefix desktop
+
       - name: Package artifacts and generate download checksums
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $exeSrc = (Resolve-Path "target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe").Path
           $dist = Join-Path $env:RUNNER_TEMP "veyrix-release-$env:GITHUB_RUN_ATTEMPT"
           $stageDir = Join-Path $dist "stage"
@@ -119,13 +129,13 @@ jobs:
           Copy-Item $exeSrc $exeOut
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipOut -Force
 
-          $exeHash = (Get-FileHash -Algorithm SHA256 $exeOut).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash -Algorithm SHA256 $zipOut).Hash.ToLowerInvariant()
-
-          $sums = @(
-            "$exeHash  $exeName"
-            "$zipHash  $zipName"
-          ) -join "`n"
+          ./desktop/scripts/package-release.ps1 -CorePath $exeSrc -OutputDirectory $dist
+          $version = $env:TAG.Substring(1)
+          $files = @($exeName, $zipName, "Veyrix_${version}_x64-setup.exe", "veyrix-desktop-portable-x64.zip")
+          $sums = ($files | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dist $_)).Hash.ToLowerInvariant()
+            "$hash  $_"
+          }) -join "`n"
           $sumsOut = Join-Path $dist "SHA256SUMS.txt"
           Set-Content -LiteralPath $sumsOut -Value ($sums + "`n") -NoNewline -Encoding utf8
           Get-Content -LiteralPath $sumsOut
@@ -148,6 +158,8 @@ jobs:
           $ghArgs = @(
             "release", "create", $env:TAG,
             $zipOut, $exeOut, $sumsOut,
+            (Join-Path $dist "Veyrix_$($env:TAG.Substring(1))_x64-setup.exe"),
+            (Join-Path $dist "veyrix-desktop-portable-x64.zip"),
             "--title", "Veyrix $($env:TAG)",
             "--verify-tag"
           )
