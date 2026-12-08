@@ -10,36 +10,52 @@
 
 ---
 
-# Veyrix（极简原生 Rust 版）
+# Veyrix
 
-只解决一件事：**Windows 校园网后台自愈重连**——开机无人值守、断网自动拉回主校园 Wi-Fi、Dr.COM 认证失效自动重新登录。
+只解决一件事：**Windows 校园网后台自愈重连**——开机无人值守、断网自动拉回主校园 Wi-Fi、Dr.COM 认证失效自动重新登录、链路假死可控恢复。
 
-- 单一原生可执行文件 `veyrix.exe`（内嵌品牌图标与版本信息），零 .NET / PowerShell 7 / Node / WebView2 / GUI 依赖。
-- 网卡级硬绑定（`IP_UNICAST_IF` + `bind` + 三级 DNS 含跨厂商 DoH `223.5.5.5` / `1.1.1.1`），绕过 Mihomo、nekotun 等 TUN 代理干扰。
-- 自动拉回主校园 SSID，支持 `ignore_profiles` 礼让手机热点等外部网络。
-- 密码仅以 Windows DPAPI（`LocalMachine`）密文存于受限目录，绝不写入日志或状态文件。
-- 本文件是**权威使用说明**。当前阶段状态、验证证据与未完成项见 [HANDOFF.md](HANDOFF.md)，品牌视觉规范见 [docs/BRAND.md](docs/BRAND.md)。
+- **双形态正交**：核心守护（`veyrix.exe`，CLI + Windows 服务）保持单一原生 Rust 可执行文件，零 .NET / PowerShell 7 / Node / WebView2 依赖；另提供可选的 **Tauri 2 + React 桌面端与紧凑托盘**（独立外壳，仅通过受限只读/提权管道与核心交互）。
+- **网卡级硬绑定**：所有探测与认证经 `IP_UNICAST_IF` + `bind` 硬绑定目标物理 Wi-Fi 网卡，配合三级 DNS（含跨厂商 DoH `223.5.5.5` / `1.1.1.1`），绕过 Mihomo、nekotun 等 TUN 代理干扰。
+- **聚焦网络自愈**：外网 DNS 失败仍独立检测校园门户并允许登录；自动拉回主校园 SSID，支持 `ignore_profiles` 礼让手机热点；在严格排除纯 DNS 与 HTTP/TLS 误判的前提下，支持双 IP + 门户佐证的链路黑洞主动断线兜底。
+- **最小暴露安全模型**：凭据仅以 Windows DPAPI（`LocalMachine`）密文存于受限目录，绝不写入日志、状态快照或诊断导出包。
+- **权威文档入口**：
+  - 使用与运维说明：本文件
+  - 发行与 CI 门禁规范：[docs/RELEASE_SPEC.md](docs/RELEASE_SPEC.md)
+  - 演进路线图与架构红线：[docs/ROADMAP.md](docs/ROADMAP.md)
+  - 当前候选版验收记录与发布说明：[docs/V0.4_VALIDATION.md](docs/V0.4_VALIDATION.md) · [docs/releases/v0.4.0-rc.1.md](docs/releases/v0.4.0-rc.1.md)
+  - 桌面提权与恢复历史契约：[docs/DESKTOP_PRIVILEGE_DESIGN.md](docs/DESKTOP_PRIVILEGE_DESIGN.md) · [docs/RECOVERY_HISTORY_CONTRACT.md](docs/RECOVERY_HISTORY_CONTRACT.md)
+  - 品牌视觉规范与历史基线：[docs/BRAND.md](docs/BRAND.md) · [HANDOFF.md](HANDOFF.md) · [docs/R0-D.md](docs/R0-D.md)
 
 ---
-
-## 桌面应用
-
-桌面端需要 Windows x64 和 Microsoft Edge WebView2 Runtime。安装包使用当前用户安装模式，便携版解压后运行 `veyrix-desktop.exe`。首次启用时选择已保存且对所有用户可用的校园 Wi-Fi，填写校园网账号密码后批准系统授权。关闭窗口后可以从托盘再次打开。后台服务使用独立的原生核心并由 Windows 服务管理器启动。
-
-在 MSVC 开发环境中运行 `npm ci --prefix desktop` 与 `npm run --prefix desktop verify` 可验证前端。使用 `desktop/scripts/package-release.ps1` 并传入已校验的 MSVC 核心产物，可构建当前用户 NSIS 安装包和便携 ZIP。候选验证与隔离实机验收记录见 [v0.4 实施验证](docs/V0.4_VALIDATION.md)。
 
 ## 1. 运行要求
 
 | 项目 | 要求 |
 | --- | --- |
 | 系统 | Windows 10 / 11 x64 |
-| 权限 | `setup`、`install`、`uninstall`、`migrate-state`、`reconnect`、`pause`、`resume`、`unblock`、`run` 需要管理员终端；`status`、`diagnose`、`wifi`、`logs` 普通用户即可 |
-| 依赖 | 无。服务只使用 Windows 原生 API |
-| 源码构建 | Rust 1.100.0；Windows GNU 工具链 + WinLibs `windres`（见第 9 节） |
+| 核心服务 / CLI 依赖 | **无**。`veyrix.exe` 只使用 Windows 原生 API |
+| 桌面端依赖（可选） | Microsoft Edge WebView2 Runtime（Win11 内置，Win10 可按需安装） |
+| 权限 | `setup`、`install`、`uninstall`、`migrate-state`、`config show/set`、`reconnect`、`pause`、`resume`、`unblock`、`run` 需要管理员终端；`status`、`diagnose`、`wifi`、`logs` 与日常打开桌面端普通用户即可（写操作按需单次 UAC 提权） |
+| 源码构建 | Rust `1.100.0`（见 `rust-toolchain.toml`）；官方发行使用 MSVC + Windows SDK `rc.exe`，兼容验证使用 GNU + WinLibs `windres`；桌面端另需 Node.js 22 |
 
 ---
 
 ## 2. 快速开始
+
+### 2.1 桌面端（普通用户推荐）
+
+从 [GitHub Releases](https://github.com/yuwen773/veyrix/releases) 下载：
+- **安装版**：`Veyrix_<版本>_x64-setup.exe`（当前用户 NSIS 安装包，不改写系统范围注册表）
+- **便携版**：`veyrix-desktop-portable-x64.zip`（解压后保留同目录 `payload\`，直接运行 `veyrix-desktop.exe`）
+
+主要特性：
+1. **首次启用向导**：选择已保存且对所有用户可用的校园 Wi-Fi，填写账号密码后仅需批准**一次 UAC**（由编译期 SHA-256 绑定的 `veyrix-bootstrap` 执行五阶段原子启用）。
+2. **极低占用托盘**：关闭主窗口后自动转入托盘，窗口关闭 5 秒内释放渲染进程，托盘菜单失焦 20 秒后自动回收 WebView2，常驻私有工作集约 2–3 MiB。
+3. **可视化自愈观测**：提供实时状态、7/14 日恢复趋势图、守护时间线、结构化活动日志、一键受控重连及策略开关（包括「允许主动断线恢复」）。
+
+### 2.2 纯核心 CLI / 服务（零 GUI 依赖）
+
+从 Releases 下载 `veyrix-v<版本>-x86_64-pc-windows-msvc.zip`（或独立 `.exe`），按 `SHA256SUMS.txt` 校验后：
 
 ```powershell
 # 1. 先在 Windows 中连接一次校园 Wi-Fi，确保配置已保存
@@ -49,7 +65,10 @@
 # 3. 管理员终端：安装并启动服务 Veyrix
 & ".\veyrix.exe" install
 
-# 4. 日常查看（普通终端即可）
+# 4. （可选，建议）开启严格准入下的主动断线兜底（3 次额度 + 120 秒冷却防风暴）
+& "C:\Program Files\Veyrix\veyrix.exe" config set --allow-active-disconnect true
+
+# 5. 日常查看（普通终端即可）
 & "C:\Program Files\Veyrix\veyrix.exe" status
 & "C:\Program Files\Veyrix\veyrix.exe" logs -n 50
 ```
@@ -120,7 +139,7 @@
 | Tier 2 | 系统解析 | 等待最多 450ms，最多四个系统解析同时在途。剔除 Fake-IP、环回、链路本地、广播与组播地址 |
 | Tier 3 | 绑定网卡跨厂商 HTTPS DoH | 总预算最多 1 秒，按剩余端点分配。AliDNS 使用固定 IP 的 `/resolve`。Cloudflare 使用固定 IP 和 `cloudflare-dns.com/dns-query`，TLS 核验服务名。详情见 [Cloudflare JSON 接口](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) |
 
-校园 `csust.edu.cn` 及其子域只使用目标 Wi-Fi 提供的 DNS，并且不受公网 UDP 退避影响（外网 DNS 失败时仍独立检测校园门户状态；同一 Wi-Fi 关联上校园 DNS 短时超时时可复用本关联已解析的校园 IP 继续直连校验 TLS 证书）。TCP、TLS 和 HTTP 读写按绝对截止时间重新计算剩余时间。
+校园 `csust.edu.cn` 及其子域只使用目标 Wi-Fi 提供的 DNS，并且不受公网 UDP 退避影响（外网 DNS 失败时仍独立检测校园门户状态；同一 Wi-Fi 关联上校园 DNS 短时超时时，限时刷新 ≤900ms 失败后可复用本关联已解析的校园 IP 继续直连校验 TLS 证书）。DNS 缓存有效期 120 秒（切网或触发主动断线后立即清空），外网探测单次总超时 3 秒（无域名 IP 存活探针 2 秒），TCP、TLS 和 HTTP 读写按绝对截止时间重新计算剩余时间。
 
 ### 5.2 连通性分类与主动断线独立准入
 
@@ -167,15 +186,12 @@
 | `private\guard_state.json` | 安全暂停、在途标记、提交和断线额度及冷却、解除和迁移记录 |
 | `private\reconnect.req`、`private\reconnect.reply` | 按守护会话和请求标识关联的委托与回执 |
 | `private\install-journal.json` | 安装快照和恢复阶段，提交或成功回滚后删除 |
+| `private\history.db` | 内嵌 SQLite 恢复历史库（最近 14 个自然日，经只读命名管道 `Veyrix.History.v1` 供桌面端查询） |
 | `guardian.lock` | 守护者目录独占锁（存在不代表正在运行） |
 | `status.json` | 普通用户只读状态快照（不含凭据） |
 | `logs\veyrix-YYYY-MM-DD.log` | 按日滚动日志（保留 14 天；启动时 + 运行期每 6 小时清理） |
 
----
-
-### 恢复历史
-
-Windows 服务将恢复过程与结构化步骤写入私有的 SQLite 数据库。数据库与日志均由后台服务维护。恢复历史保留最近 14 个本地自然日，界面查询走独立的本机只读通道。普通卸载保留历史，`uninstall --purge` 在既有固定路径和权限校验通过后删除历史文件。参阅 [恢复历史契约](docs/RECOVERY_HISTORY_CONTRACT.md)。
+> 桌面端受控重连通过本地命名管道 `Veyrix.Reconnect.v1` 送达运行中服务；首次启用与设置修改经 `veyrix-bootstrap` + 一次性匿名/命名提权通道完成，详见 [桌面提权设计](docs/DESKTOP_PRIVILEGE_DESIGN.md) 与 [恢复历史契约](docs/RECOVERY_HISTORY_CONTRACT.md)。
 
 ## 8. 安装、升级、回滚与从 AutoNetGuard 切换
 
@@ -224,20 +240,37 @@ Start-Service AutoNetGuard
 
 ---
 
-## 9. 构建与测试
+## 9. 构建、测试与打包
 
-工具链版本由 `rust-toolchain.toml` 固定。R0-D 离线复现使用 `x86_64-pc-windows-gnu`、WinLibs UCRT POSIX SEH r2 的 GCC 16.1.0 和 GNU ld/windres 2.46.0.20260210。将对应编译器和资源工具放在 PATH，提前缓存该工具链与 `Cargo.lock` 中的依赖。若使用本机已缓存的 stable 别名，先核对 `rustc -Vv` 为 `1.100.0 (0ef1bc386)` 和相同目标。
+Rust 工具链版本由根目录 `rust-toolchain.toml` 唯一锁定（当前 `1.100.0`）。官方 GitHub Release 以 `x86_64-pc-windows-msvc` 为权威目标（`/Brepro` + Windows SDK `rc.exe`），`x86_64-pc-windows-gnu`（`-Wl,--no-insert-timestamp` + WinLibs `windres`）作为兼容验证目标，CI 并行校验双工具链与桌面端。完整口径见 [docs/RELEASE_SPEC.md](docs/RELEASE_SPEC.md)。
+
+### 核心服务与 CLI（MSVC 权威目标）
 
 ```powershell
-cargo fmt --check
-cargo test --locked --offline
-cargo clippy --all-targets --locked --offline -- -D warnings
-cargo build --release --locked --offline --target-dir target/release-a
-cargo build --release --locked --offline --target-dir target/release-b
-Get-FileHash target/release-a/release/veyrix.exe,target/release-b/release/veyrix.exe
+# 确保 Windows SDK x64 rc.exe 在 PATH 或 RC 环境变量中
+cargo fmt --all --check
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/release-a
+cargo build --release --target x86_64-pc-windows-msvc --locked --target-dir target/release-b
+Get-FileHash target/release-a/x86_64-pc-windows-msvc/release/veyrix.exe,target/release-b/x86_64-pc-windows-msvc/release/veyrix.exe
 ```
 
-核对两份原始 SHA-256。GNU 链接禁用 PE 时间戳注入，Windows 版本资源仍从 `Cargo.toml` 生成。最新离线证据和独立复审范围见 [R0-D 交接](docs/R0-D.md)。
+### 桌面端验证与打包（MSVC + Node.js 22）
+
+```powershell
+npm ci --prefix desktop
+npm run --prefix desktop verify
+cargo test -p veyrix-desktop --locked --features trusted-bootstrap
+cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap --all-targets -- -D warnings
+
+# 传入已校验的 MSVC 核心产物，生成当前用户 NSIS 安装包与便携 ZIP
+./desktop/scripts/package-release.ps1 `
+  -CorePath target/release-a/x86_64-pc-windows-msvc/release/veyrix.exe `
+  -OutputDirectory dist
+```
+
+GNU 本地离线复现流程与历史基线见 [docs/R0-D.md](docs/R0-D.md)，最新 v0.4 候选验收记录见 [docs/V0.4_VALIDATION.md](docs/V0.4_VALIDATION.md)。
 
 ---
 

@@ -1,8 +1,8 @@
 # Veyrix 演进路线图与架构红线（Roadmap）
 
-> 文档状态：规范草案（对齐 R0-D 基线 `c84530c`）\
+> 文档状态：持续更新（当前进度：`v0.2.0` 已发布，`v0.4.0-rc.1` 候选中）\
 > 适用范围：Veyrix 从 `v0.1.x` 到 `v1.0` 的阶段规划、非目标约束与架构红线\
-> 关联文档：[HANDOFF.md](../HANDOFF.md) · [docs/R0-D.md](R0-D.md) · [docs/CLI_JSON_DRAFT.md](CLI_JSON_DRAFT.md) · [docs/RELEASE_SPEC.md](RELEASE_SPEC.md)
+> 关联文档：[HANDOFF.md](../HANDOFF.md) · [docs/R0-D.md](R0-D.md) · [docs/V0.4_VALIDATION.md](V0.4_VALIDATION.md) · [docs/RELEASE_SPEC.md](RELEASE_SPEC.md)
 
 ---
 
@@ -22,10 +22,10 @@ Veyrix 只解决一件事：**Windows 校园网后台无人值守自愈重连**�
 
 | 阶段 | 核心目标 | 交付范围 | 阶段准出门槛 |
 | --- | --- | --- | --- |
-| **`v0.1.x`**<br>*(当前 · R0-D `c84530c` → R0-E → R1)* | 核心稳定性与真实现场验收 | 完成 `c84530c` 的再次独立源码复审（R0-E）；补齐 `docs/R0-D.md` 中 5 类隔离 Windows `NOT_RUN` 实机验收矩阵；经项目所有者授权后执行 `AutoNetGuard → Veyrix` 受控切换并稳定观察。 | 独立复审 0 P0 / 0 P1；5 类隔离验收有真实证据；R1 现网切换与回退验证通过。 |
-| **`v0.2`**<br>*(单 Crate 轻量演进)* | 实验性 JSON CLI、配置管理、白名单脱敏诊断、统一发行规范 | 保留单 Crate 结构；提供 `0.2-experimental` 实验性 `--json` 输出；拆分公开摘要（`status`）与管理员私有配置（`config show/set`）；落地严格结构化白名单的 `diagnose --export`；启用统一 CI/Release 流水线。 | 100% 保留 R0-D 安全不变量与单测；新增白名单隐私防泄漏单测全绿；CI 双轨与 Release 双构建哈希一致。 |
-| **`v0.3`**<br>*(按需拆仓 · 多高校扩展)* | 多高校认证适配、无绕过协议抽象、Workspace 拆分 | 当真实引入第二类高校门户（如其他 Dr.COM 变体 / 深澜 SRun）时，拆分严格 DAG 的 Cargo Workspace；落地由核心层垄断最终认证提交权的 `PortalAdapter` 架构；提供离线 `FakeHttp` 门户合规测试套。 | 编译期无循环依赖；第三方/新增适配器无法绕过写前 WAL 闸门与校园本地 DNS 约束。 |
-| **`v0.4`**<br>*(独立桌面客户端)* | 独立 `Tauri 2 + React` 桌面外壳与安装器 | 开发独立桌面客户端（内置系统托盘与安全暂停通知，复用 `assets/brand/tray/`）；**专项安全设计与独立评审 GUI ↔ Service 提权通信边界**；提供 Windows 安装向导（Inno Setup / WiX）。 | 核心 `veyrix.exe` 保持纯 Rust 零 WebView2 依赖；GUI 提权通道通过独立安全评审。 |
+| **`v0.1.x`**<br>*(已完成基线 · R0-D `c84530c`)* | 核心稳定性与安全收口 | 完成 R0-D 安全不变量与离线双构建复现，为后续版本确立安全底线。 | 独立复审收口；离线双构建哈希一致。 |
+| **`v0.2`**<br>*(已发布 · `v0.2.0`)* | 实验性 JSON CLI、配置管理、白名单脱敏诊断、统一发行规范 | 保留单 Crate 结构；提供 `0.2-experimental` `--json` 输出；落地 `config show/set` 与严格白名单 `diagnose --export`；启用统一 CI/Release 流水线并完成主要校园网实机验证。 | CI 双轨与 Release 双构建哈希一致；已发布 GitHub Release `v0.2.0`。 |
+| **`v0.3`**<br>*(按需推迟 · 多高校扩展)* | 多高校认证适配、无绕过协议抽象 | 仅当真实引入第二类高校门户（如其他 Dr.COM 变体 / 深澜 SRun）时再按需拆分核心与门户适配层；落地由核心层垄断最终认证提交权的 `PortalAdapter` 架构。 | 编译期无循环依赖；第三方/新增适配器无法绕过写前 WAL 闸门与校园本地 DNS 约束。 |
+| **`v0.4`**<br>*(当前 · `v0.4.0-rc.1` 预发布)* | 独立 `Tauri 2 + React` 桌面外壳、恢复历史、受控提权与核心自愈加固 | 保持纯 Rust 核心零 WebView2 依赖；新增 `crates/veyrix-proto` 与 `desktop/`（NSIS 安装包 + 便携包 + 紧凑托盘）；落地 14 日 SQLite 恢复历史、受信 `veyrix-bootstrap` 提权通道与受控重连管道；修复外网 DNS 失败阻塞门户认证与黑洞期 DNS 缓存过期清零假死窗口问题。 | 三轨 CI（MSVC/GNU/Desktop）全绿；补齐 `docs/V0.4_VALIDATION.md` 剩余隔离与真机验收项后转正 `v0.4.0`。 |
 | **`v1.0`**<br>*(正式开源稳定版)* | 成熟开源产品与稳定兼容契约 | 经过 `v0.2–v0.4` 真实场景验证后，正式冻结 `Contract v1`（semver 兼容承诺），完善多高校社区贡献文档与发行维护流程。 | Contract v1 冻结并具备回归兼容测试；稳定运行周期达标。 |
 
 ---
