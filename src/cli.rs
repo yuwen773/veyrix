@@ -817,8 +817,10 @@ fn cmd_diagnose(
             net_check.connectivity.label()
         },
         ip_live_text,
-        if net_check.connectivity == ConnectivityKind::ConnectivityUnknown {
-            "[不触发主动断线]"
+        if net_check.connectivity == ConnectivityKind::DnsFailure {
+            "[纯 DNS 故障，不触发主动断线]"
+        } else if net_check.connectivity == ConnectivityKind::ConnectivityUnknown {
+            "[外网 DNS 失败，需结合门户与双 IP 结果判断]"
         } else {
             ""
         }

@@ -120,24 +120,24 @@
 | Tier 2 | 系统解析 | 等待最多 450ms，最多四个系统解析同时在途。剔除 Fake-IP、环回、链路本地、广播与组播地址 |
 | Tier 3 | 绑定网卡跨厂商 HTTPS DoH | 总预算最多 1 秒，按剩余端点分配。AliDNS 使用固定 IP 的 `/resolve`。Cloudflare 使用固定 IP 和 `cloudflare-dns.com/dns-query`，TLS 核验服务名。详情见 [Cloudflare JSON 接口](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) |
 
-校园 `csust.edu.cn` 及其子域只使用目标 Wi-Fi 提供的 DNS，并且不受公网 UDP 退避影响。TCP、TLS 和 HTTP 读写按绝对截止时间重新计算剩余时间。
+校园 `csust.edu.cn` 及其子域只使用目标 Wi-Fi 提供的 DNS，并且不受公网 UDP 退避影响（外网 DNS 失败时仍独立检测校园门户状态；同一 Wi-Fi 关联上校园 DNS 短时超时时可复用本关联已解析的校园 IP 继续直连校验 TLS 证书）。TCP、TLS 和 HTTP 读写按绝对截止时间重新计算剩余时间。
 
 ### 5.2 连通性分类与主动断线独立准入
 
-探针结果细分为 6 类 `ConnectivityKind`，杜绝将 DNS、混合异常或 HTTP/TLS 错误误判为物理链路假死：
+探针结果细分为 6 类 `ConnectivityKind`，在避免纯 DNS 故障或 HTTP/TLS 错误误断线的同时，防止真实黑洞因公网 DNS 缓存过期而卡死：
 
 | 分类 | 触发条件 | 是否允许触发主动断线 |
 | --- | --- | :---: |
 | `Online` | 任一 HTTPS `robots.txt` 校验通过 | 否 |
 | `DnsFailure` | 全部探针 DNS 失败，且至少一个无域名公网 IP（`223.5.5.5` / `1.1.1.1`）有响应 | **绝不** |
-| `ConnectivityUnknown` | 全部探针 DNS 失败，且全部无域名公网 IP 也未响应（缺少链路假死独立证据） | **绝不** |
-| `MixedFailure` | 部分探针 DNS 失败、部分非 DNS 失败（混合异常，结论不充分） | **绝不** |
+| `ConnectivityUnknown` | 全部探针 DNS 失败，且无域名公网 IP 也未响应 | **仅满足下方双 IP + 门户黑洞独立准入时** |
+| `MixedFailure` | 部分探针 DNS 失败、部分非 DNS 失败（若非 DNS 项出现 TLS/HTTP 响应则绝不断线） | **仅非 DNS 项全为 TCP 不可达且满足下方独立准入时** |
 | `HttpOrTlsFailure` | DNS 已解析成功，但失败来自 TLS 校验、HTTP 状态码、门户劫持或正文不匹配 | **绝不** |
 | `TransportUnreachable` | 全部探针实际尝试 TCP 连接且均确认连接超时或目的地不可达 | **需满足下方独立准入条件** |
 
 **主动断线独立准入条件**（必须同时满足才开始累计 30s + 3 轮假死窗口）：
 1. Wi-Fi 已就绪（`Ready`）且外网不在线；
-2. `connectivity == TransportUnreachable`（无任何 DNS / TLS / HTTP 状态异常）；
+2. 外网探测未出现 DNS 成功后的 HTTP/TLS 响应（`TransportUnreachable`，或黑洞期间外网 DNS 缓存过期退化出的 `MixedFailure` / `ConnectivityUnknown`）；
 3. 无域名双公网 IP 存活探针（`223.5.5.5` 与 `1.1.1.1`）**TCP 均确认不可达**；
 4. 具备门户侧独立黑洞佐证：门户明确报告 `LoggedIn`（已认证但外网数据面全黑洞）**或**门户自身同样有明确的 TCP 不可达结果。
 

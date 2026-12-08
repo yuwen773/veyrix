@@ -9,7 +9,8 @@ pub const INTERNET_TARGETS: [(&str, &str); 2] = [
     ("MicrosoftRobots", "https://www.microsoft.com/robots.txt"),
 ];
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
 /// 不含域名的双厂商 IP 存活探针：用于区分“纯 DNS 故障”“连通性未知”与“链路黑洞”。
 pub const NO_DNS_LIVENESS_URLS: [&str; 2] = ["https://223.5.5.5/", "https://1.1.1.1/"];
 const PORTAL_REDIRECT_KEYWORDS: [&str; 4] = ["drcom", "portal", "webauth", "srun"];
@@ -143,7 +144,16 @@ pub fn check_internet(http: &dyn HttpTransport) -> InternetCheck {
         };
         (kind, reachable)
     } else if any_failed_by_dns {
-        (ConnectivityKind::MixedFailure, None)
+        let non_dns_all_tcp_unreachable = probes
+            .iter()
+            .filter(|p| p.status != ProbeStatus::DnsError)
+            .all(|p| p.status.is_transport_unreachable());
+        let reachable = if non_dns_all_tcp_unreachable {
+            link_reachable_without_dns(http)
+        } else {
+            None
+        };
+        (ConnectivityKind::MixedFailure, reachable)
     } else if all_transport_unreachable {
         (
             ConnectivityKind::TransportUnreachable,
@@ -167,7 +177,7 @@ pub fn check_internet(http: &dyn HttpTransport) -> InternetCheck {
 fn link_reachable_without_dns(http: &dyn HttpTransport) -> Option<bool> {
     let mut definite = true;
     for url in NO_DNS_LIVENESS_URLS {
-        match http.get(url, PROBE_TIMEOUT) {
+        match http.get(url, LIVENESS_TIMEOUT) {
             Ok(_)
             | Err(
                 TransportError::Tls(_) | TransportError::InvalidResponse(_) | TransportError::Io(_),
@@ -427,5 +437,36 @@ mod tests {
         let res2 = check_internet(&blackhole);
         assert_eq!(res2.connectivity, ConnectivityKind::TransportUnreachable);
         assert_eq!(res2.ip_liveness_reachable, Some(false));
+    }
+
+    #[test]
+    fn mixed_dns_and_tcp_unreachable_records_ip_liveness_corroboration() {
+        let blackhole = FakeHttp(Box::new(|url| {
+            if url.contains("baidu") {
+                Err(TransportError::Dns("cache expired".into()))
+            } else {
+                Err(TransportError::TcpUnreachable("timeout".into()))
+            }
+        }));
+        let res = check_internet(&blackhole);
+        assert_eq!(res.connectivity, ConnectivityKind::MixedFailure);
+        assert_eq!(res.ip_liveness_reachable, Some(false));
+
+        let ip_alive = FakeHttp(Box::new(|url| {
+            if url.contains("baidu") {
+                Err(TransportError::Dns("cache expired".into()))
+            } else if url.contains("1.1.1.1") {
+                Ok(HttpResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                })
+            } else {
+                Err(TransportError::TcpUnreachable("timeout".into()))
+            }
+        }));
+        let res2 = check_internet(&ip_alive);
+        assert_eq!(res2.connectivity, ConnectivityKind::MixedFailure);
+        assert_eq!(res2.ip_liveness_reachable, Some(true));
     }
 }

@@ -489,7 +489,9 @@ impl MonitorEngine {
                 ip_liveness_reachable = net_check.ip_liveness_reachable;
                 if direct_online {
                     portal_state = PortalState::LoggedIn;
-                } else if !net_check.dns_unresolved {
+                } else {
+                    // 校园门户仅使用本机 Wi-Fi 校园 DNS；即使外网 DNS 在未认证或黑洞时失败，
+                    // 仍须只读检查门户状态，才能识别“需登录”或获取黑洞佐证。
                     let insp = portal::inspect_status(http, &cfg.portal_origin);
                     portal_state = insp.state;
                     portal_transport_unreachable = insp.transport_unreachable;
@@ -509,12 +511,14 @@ impl MonitorEngine {
             ip_liveness_reachable,
             portal_transport_unreachable,
         };
+        let blackhole_admitted = crate::policy::is_active_disconnect_admitted(&obs);
         if cfg.enabled && link.state == WifiState::Ready {
             if direct_online {
                 self.emit_history(Event::Online, Instant::now());
             } else if portal_state == PortalState::NeedsLogin
                 || (self.active_http().is_some()
-                    && connectivity == ConnectivityKind::TransportUnreachable)
+                    && (connectivity == ConnectivityKind::TransportUnreachable
+                        || blackhole_admitted))
             {
                 self.emit_history(Event::Fault { initial: true }, Instant::now());
             }
@@ -696,6 +700,7 @@ impl MonitorEngine {
                 self.record_wifi_history(StepKind::WifiDisconnect, &outcome);
                 match outcome {
                     Ok(WifiActionResult::Issued) => {
+                        self.http = None;
                         detail = format!(
                             "已触发主动断线兜底（第 {}/3 次），下轮将重连主 Wi-Fi",
                             self.policy.disconnect_attempts
@@ -735,15 +740,15 @@ impl MonitorEngine {
             "认证已暂停"
         } else if self.policy.is_submission_pending() {
             "提交结果待复检"
+        } else if portal_state == PortalState::NeedsLogin || blackhole_admitted {
+            "正在自愈"
         } else if connectivity == ConnectivityKind::DnsFailure {
             "DNS 解析异常"
         } else if connectivity == ConnectivityKind::ConnectivityUnknown {
             "连通性未知(DNS)"
         } else if connectivity == ConnectivityKind::MixedFailure {
             "DNS/传输混合异常"
-        } else if connectivity == ConnectivityKind::HttpOrTlsFailure
-            && portal_state != PortalState::NeedsLogin
-        {
+        } else if connectivity == ConnectivityKind::HttpOrTlsFailure {
             "HTTP/TLS 异常"
         } else {
             "正在自愈"
@@ -1652,6 +1657,128 @@ mod tests {
         assert_eq!(store.load_guard_state().unwrap().disconnect_attempts, 0);
 
         drop(consumer);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn public_dns_outage_still_inspects_portal_and_authenticates() {
+        let store = isolated_store("dns-outage-portal-login");
+        let persisted = store.initialize_guard_state().unwrap();
+        let login_calls = Arc::new(AtomicU32::new(0));
+        let login_calls_ref = login_calls.clone();
+
+        let http = FakeHttp(Box::new(move |url| {
+            if url.contains("robots.txt") {
+                Err(TransportError::Dns("公网 DNS 在未认证时不可达".into()))
+            } else if url.contains("223.5.5.5") || url.contains("1.1.1.1") {
+                Err(TransportError::TcpUnreachable("公网 IP 被网关阻断".into()))
+            } else if url.contains("/drcom/chkstatus") {
+                ok_json(r#"dr1001({"result":0,"v4ip":"10.10.20.30"});"#)
+            } else if url.contains("msftconnecttest") {
+                Ok(HttpResponse {
+                    status: 302,
+                    headers: vec![(
+                        "Location".into(),
+                        "https://login.csust.edu.cn/?wlanuserip=10.10.20.30&wlanacip=10.0.0.1&wlanacname=AC01&wlanusermac=aabbccddeeff".into(),
+                    )],
+                    body: vec![],
+                })
+            } else if url.contains("/loadConfig") {
+                ok_json(
+                    r#"dr1001({"result":1,"data":{"en_md5":0,"password_cut":"0","enable_r3":0}})"#,
+                )
+            } else if url.contains("/eportal/portal/login") {
+                login_calls_ref.fetch_add(1, Ordering::SeqCst);
+                ok_json(r#"dr1003({"result":"1"})"#)
+            } else {
+                Err(TransportError::Connect("unexpected".into()))
+            }
+        }));
+
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: Arc::new(AtomicU32::new(0)),
+        };
+        let t0 = Instant::now();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, t0),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(http));
+
+        engine.tick(t0);
+        assert_eq!(
+            login_calls.load(Ordering::SeqCst),
+            1,
+            "公网 DNS 失败但校园门户可达且返回 NeedsLogin 时，必须触发自动登录"
+        );
+        assert_eq!(engine.last_snapshot().unwrap().state, "正在自愈");
+
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn corroborated_blackhole_across_dns_expiry_disconnects_wifi() {
+        let store = isolated_store("blackhole-dns-expiry");
+        let persisted = store.initialize_guard_state().unwrap();
+        let disconnects = Arc::new(AtomicU32::new(0));
+        let phase = Arc::new(AtomicU32::new(0));
+        let phase_ref = phase.clone();
+
+        let http = FakeHttp(Box::new(move |url| {
+            if url.contains("/drcom/chkstatus") {
+                return ok_json(r#"dr1001({"result":1,"v4ip":"10.10.20.30"});"#);
+            }
+            if url.contains("223.5.5.5") || url.contains("1.1.1.1") {
+                return Err(TransportError::TcpUnreachable("blackhole".into()));
+            }
+            match phase_ref.load(Ordering::SeqCst) {
+                0 => Err(TransportError::TcpUnreachable("cached ip timeout".into())),
+                1 if url.contains("baidu") => {
+                    Err(TransportError::Dns("baidu cache expired".into()))
+                }
+                1 => Err(TransportError::TcpUnreachable(
+                    "msft cached ip timeout".into(),
+                )),
+                _ => Err(TransportError::Dns("all public dns expired".into())),
+            }
+        }));
+
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: disconnects.clone(),
+        };
+        let t0 = Instant::now();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, t0),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(http));
+
+        // 第 1 轮：TransportUnreachable
+        engine.tick(t0);
+        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+
+        // 第 2 轮：MixedFailure（一条外网 DNS 过期，另一条 TCP 不可达）
+        phase.store(1, Ordering::SeqCst);
+        engine.tick(t0 + Duration::from_secs(15));
+        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+
+        // 第 3 轮：ConnectivityUnknown（两条外网 DNS 均过期，但双 IP 仍不可达且门户确认已登录）
+        phase.store(2, Ordering::SeqCst);
+        engine.tick(t0 + Duration::from_secs(31));
+        assert_eq!(
+            disconnects.load(Ordering::SeqCst),
+            1,
+            "真实黑洞期间公网 DNS 缓存过期不应清零 30s 假死窗口"
+        );
+
         let _ = std::fs::remove_dir_all(store.root());
     }
 }
