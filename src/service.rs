@@ -12,6 +12,9 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
+use veyrix_proto::{StepKind, StepResult};
+
+use crate::history::{Cause, Event, History};
 use crate::interlock::{self, GuardianLease, InstallLease};
 use crate::json_out::{EXPERIMENTAL_SCHEMA_VERSION, EffectiveConfigSummary};
 use crate::net::{DirectHttpClient, HttpTransport};
@@ -24,6 +27,8 @@ use crate::wifi::{NativeWifi, WifiActionResult, WifiBackend, WifiLink, WifiState
 
 pub const SERVICE_NAME: &str = "Veyrix";
 const TICK_INTERVAL: Duration = Duration::from_secs(2);
+/// 手动触发断开重连后，在同轮等待网卡转为 Disconnected 的上限。
+const MANUAL_DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 /// 运行期周期性复查旧服务冲突的间隔（所有主动网络动作前还会额外即时复核）。
 const LEGACY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -79,7 +84,7 @@ fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
     status_handle.set_service_status(status(ServiceState::StartPending, 0))?;
     let start = (|| -> Result<_> {
         let (admission, handoff) = InstallLease::admit_service(ticket)?;
-        if admission.is_some() && store.install_journal_path().try_exists()? {
+        if admission.is_some() && store.has_install_journal()? {
             anyhow::bail!("安装事务尚未恢复，请先执行 veyrix install");
         }
         let guardian = if handoff {
@@ -100,6 +105,24 @@ fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
     };
     engine.reconnect_session = Some(session);
     status_handle.set_service_status(status(ServiceState::Running, 0))?;
+    let history_writer = match History::start(store.clone()) {
+        Ok((history, reader, writer)) => {
+            engine.history = Some(history);
+            let history_pipe = crate::history_pipe::start(reader).ok();
+            if history_pipe.is_none() {
+                store.append_log("WARN", "恢复历史读取接口不可用。");
+            }
+            Some((writer, history_pipe))
+        }
+        Err(_) => {
+            store.append_log("WARN", "恢复历史线程不可用。");
+            None
+        }
+    };
+    let reconnect_pipe = crate::reconnect_pipe::start(store.clone()).ok();
+    if reconnect_pipe.is_none() {
+        store.append_log("WARN", "服务重连接口不可用。");
+    }
     store.prune_old_logs();
     store.append_log("INFO", "Veyrix 后台服务已就绪。");
 
@@ -110,7 +133,7 @@ fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
         let tick_start = Instant::now();
         // An installer-authorized service can report ready before the durable
         // transaction commits. No recovery actions run while its journal exists.
-        let keep_awake = if matches!(store.install_journal_path().try_exists(), Ok(false)) {
+        let keep_awake = if matches!(store.has_install_journal(), Ok(false)) {
             engine.tick(Instant::now())
         } else {
             false
@@ -133,6 +156,17 @@ fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
     power.update(false);
     store.append_log("INFO", "Veyrix 后台服务正在停止。");
 
+    if let Some(pipe) = reconnect_pipe {
+        pipe.stop();
+    }
+    engine.emit_history(Event::End, Instant::now());
+    drop(engine.history.take());
+    if let Some((writer, pipe)) = history_writer {
+        if let Some(pipe) = pipe {
+            pipe.stop();
+        }
+        writer.join();
+    }
     drop(_consumer);
     drop(_guardian);
     let _ = status_handle.set_service_status(status(ServiceState::Stopped, 0));
@@ -144,7 +178,7 @@ fn run_service_lifecycle(store: &Store, ticket: Option<&str>) -> Result<()> {
 pub fn run_foreground(store: Store) -> Result<()> {
     let (lease, mut engine, _consumer) = {
         let _admission = InstallLease::acquire()?;
-        if store.install_journal_path().try_exists()? {
+        if store.has_install_journal()? {
             anyhow::bail!("安装事务尚未恢复，请先执行 veyrix install");
         }
         let lease = GuardianLease::acquire(&store, "Veyrix 前台守护")?;
@@ -212,6 +246,8 @@ pub struct MonitorEngine {
     legacy_conflict_reason: Option<String>,
     last_persist_retry: Option<Instant>,
     reconnect_session: Option<String>,
+    history: Option<History>,
+    history_target: Option<(String, String)>,
 }
 
 impl MonitorEngine {
@@ -260,6 +296,8 @@ impl MonitorEngine {
             legacy_conflict_reason: None,
             last_persist_retry: None,
             reconnect_session: None,
+            history: None,
+            history_target: None,
         }
     }
 
@@ -279,6 +317,7 @@ impl MonitorEngine {
         let cfg = match self.store.load_config() {
             Ok(Some(c)) => c,
             Ok(None) => {
+                self.emit_history(Event::End, now);
                 self.publish(
                     StatusSnapshot {
                         updated_at: Utc::now(),
@@ -306,6 +345,7 @@ impl MonitorEngine {
                 return false;
             }
             Err(err) => {
+                self.emit_history(Event::End, now);
                 self.log_if_changed("ERROR", &format!("读取配置失败：{err:#}"));
                 self.publish(
                     StatusSnapshot {
@@ -336,6 +376,7 @@ impl MonitorEngine {
 
         // 运行期周期性冲突检测：任一旧服务（AutoNet / AutoNetGuard）启动/过渡/自启或查询失败时停止网络操作。
         if let Some(conflict_reason) = self.check_legacy_conflict_periodic(now) {
+            self.emit_history(Event::End, now);
             self.publish_conflict(&cfg, conflict_reason);
             return cfg.enabled && cfg.keep_awake_on_ac;
         }
@@ -345,6 +386,7 @@ impl MonitorEngine {
             #[cfg(test)]
             Ok(None) if self.store.load_guard_state().is_ok() => {}
             _ => {
+                self.emit_history(Event::End, now);
                 self.policy.pause_with_reason("守卫状态文件缺失或无法验证");
                 self.log_if_changed("ERROR", "守卫状态文件缺失或无法验证");
                 return cfg.enabled && cfg.keep_awake_on_ac;
@@ -395,33 +437,31 @@ impl MonitorEngine {
         let mut direct_online = false;
         let mut connectivity = ConnectivityKind::TransportUnreachable;
         let mut ip_liveness_reachable = None;
+        let policy_cfg = cfg.to_policy_settings(creds.is_some());
+        if self.history.is_some() {
+            if self
+                .history_target
+                .as_ref()
+                .is_none_or(|(id, profile)| *id != cfg.interface_id || *profile != cfg.wifi_profile)
+            {
+                self.emit_history(Event::End, now);
+                self.history_target = Some((cfg.interface_id.clone(), cfg.wifi_profile.clone()));
+            }
+            if !cfg.enabled
+                || matches!(&link.state, WifiState::OtherProfile(profile) if !policy_cfg.should_reclaim(profile))
+            {
+                self.emit_history(Event::End, now);
+            } else if matches!(
+                link.state,
+                WifiState::Disconnected | WifiState::OtherProfile(_)
+            ) {
+                self.emit_history(Event::Fault { initial: false }, now);
+            }
+        }
         if let Some(session) = &self.reconnect_session {
             match self.store.take_reconnect_request(session) {
                 Ok(Some(request)) => {
-                    let (ok, message) =
-                        if let Some(reason) = self.check_legacy_conflict_now(Instant::now()) {
-                            (false, format!("重连被旧版冲突阻止：{reason}"))
-                        } else {
-                            match self
-                                .wifi
-                                .connect(&cfg.interface_id, &cfg.wifi_profile, true)
-                            {
-                                Ok(WifiActionResult::Issued) => {
-                                    self.policy.record_wifi_attempt(Instant::now());
-                                    (
-                                        true,
-                                        format!("已请求连接主校园 Wi-Fi：{}", cfg.wifi_profile),
-                                    )
-                                }
-                                Ok(WifiActionResult::Skipped(why)) => {
-                                    (false, format!("已跳过重连：{why}"))
-                                }
-                                Ok(WifiActionResult::Failed(code)) => {
-                                    (false, format!("重连调用失败，Win32 错误码 {code}"))
-                                }
-                                Err(err) => (false, format!("重连调用失败：{err:#}")),
-                            }
-                        };
+                    let (ok, message) = self.handle_manual_reconnect(&cfg, &link);
                     self.store
                         .append_log(if ok { "INFO" } else { "WARN" }, &message);
                     if let Err(err) = self.store.reply_to_reconnect(&request, ok, &message) {
@@ -469,7 +509,16 @@ impl MonitorEngine {
             ip_liveness_reachable,
             portal_transport_unreachable,
         };
-        let policy_cfg = cfg.to_policy_settings(creds.is_some());
+        if cfg.enabled && link.state == WifiState::Ready {
+            if direct_online {
+                self.emit_history(Event::Online, Instant::now());
+            } else if portal_state == PortalState::NeedsLogin
+                || (self.active_http().is_some()
+                    && connectivity == ConnectivityKind::TransportUnreachable)
+            {
+                self.emit_history(Event::Fault { initial: true }, Instant::now());
+            }
+        }
         let decision = self.policy.decide(&obs, &policy_cfg, now);
 
         if let Some(secs) = decision.recovered_after_secs {
@@ -503,10 +552,11 @@ impl MonitorEngine {
                     return cfg.enabled && cfg.keep_awake_on_ac;
                 }
                 self.policy.record_wifi_attempt(Instant::now());
-                match self
+                let outcome = self
                     .wifi
-                    .connect(&cfg.interface_id, &cfg.wifi_profile, false)
-                {
+                    .connect(&cfg.interface_id, &cfg.wifi_profile, false);
+                self.record_wifi_history(StepKind::WifiReconnect, &outcome);
+                match outcome {
                     Ok(WifiActionResult::Issued) => {
                         detail = format!("已请求连接主校园 Wi-Fi（{}）", cfg.wifi_profile);
                         self.store.append_log("INFO", &detail);
@@ -530,10 +580,11 @@ impl MonitorEngine {
                     return cfg.enabled && cfg.keep_awake_on_ac;
                 }
                 self.policy.record_wifi_attempt(Instant::now());
-                match self
+                let outcome = self
                     .wifi
-                    .connect(&cfg.interface_id, &cfg.wifi_profile, true)
-                {
+                    .connect(&cfg.interface_id, &cfg.wifi_profile, true);
+                self.record_wifi_history(StepKind::WifiReclaim, &outcome);
+                match outcome {
                     Ok(WifiActionResult::Issued) => {
                         detail = format!(
                             "已从 {from_profile} 切回主校园 Wi-Fi（{}）",
@@ -562,8 +613,26 @@ impl MonitorEngine {
                 }
                 if let Some(creds) = &creds {
                     let store = self.store.clone();
-                    let outcome = self.run_authenticated_login(&store, &cfg.portal_origin, creds);
-                    if let Some(outcome) = outcome {
+                    if let Some((outcome, submitted)) =
+                        self.run_authenticated_login(&store, &cfg.portal_origin, creds)
+                    {
+                        let result = match &outcome {
+                            LoginOutcome::Accepted if submitted => StepResult::Accepted,
+                            LoginOutcome::Accepted => StepResult::AlreadyOnline,
+                            LoginOutcome::RejectedCredentials(_) => StepResult::RejectedCredentials,
+                            LoginOutcome::SubmissionUnknown(_) => StepResult::SubmissionUnknown,
+                            LoginOutcome::PreSubmitAborted(_)
+                            | LoginOutcome::PreconditionNotMet(_) => StepResult::Skipped,
+                            _ => StepResult::Failed,
+                        };
+                        self.emit_history(
+                            Event::Step {
+                                kind: StepKind::PortalAuth,
+                                result,
+                                cause: if submitted { Cause::Guard } else { Cause::None },
+                            },
+                            Instant::now(),
+                        );
                         if !matches!(outcome, LoginOutcome::PreSubmitAborted(_)) {
                             let need_save =
                                 self.policy.record_login_outcome(&outcome, Instant::now());
@@ -587,6 +656,19 @@ impl MonitorEngine {
             RecoveryAction::RecheckPortal => {
                 if let Some(http) = self.active_http() {
                     let insp = portal::inspect_status(http, &cfg.portal_origin);
+                    let result = match insp.state {
+                        PortalState::LoggedIn => StepResult::Accepted,
+                        PortalState::NeedsLogin => StepResult::LoginRequired,
+                        PortalState::Unknown => StepResult::Failed,
+                    };
+                    self.emit_history(
+                        Event::Step {
+                            kind: StepKind::PortalRecheck,
+                            result,
+                            cause: Cause::None,
+                        },
+                        Instant::now(),
+                    );
                     let need_save = self
                         .policy
                         .record_recheck_result(insp.state, Instant::now());
@@ -610,7 +692,9 @@ impl MonitorEngine {
                     self.publish_conflict(&cfg, conflict);
                     return cfg.enabled && cfg.keep_awake_on_ac;
                 }
-                match self.wifi.disconnect(&cfg.interface_id, &cfg.wifi_profile) {
+                let outcome = self.wifi.disconnect(&cfg.interface_id, &cfg.wifi_profile);
+                self.record_wifi_history(StepKind::WifiDisconnect, &outcome);
+                match outcome {
                     Ok(WifiActionResult::Issued) => {
                         detail = format!(
                             "已触发主动断线兜底（第 {}/3 次），下轮将重连主 Wi-Fi",
@@ -633,6 +717,16 @@ impl MonitorEngine {
             }
         }
 
+        if self.policy.is_paused() {
+            self.emit_history(
+                Event::Step {
+                    kind: StepKind::SafetyPaused,
+                    result: StepResult::Paused,
+                    cause: Cause::None,
+                },
+                Instant::now(),
+            );
+        }
         let state_label = if direct_online {
             "校园网在线"
         } else if !cfg.enabled {
@@ -691,13 +785,152 @@ impl MonitorEngine {
         cfg.enabled && cfg.keep_awake_on_ac
     }
 
+    fn handle_manual_reconnect(
+        &mut self,
+        cfg: &crate::store::Config,
+        link: &WifiLink,
+    ) -> (bool, String) {
+        if let Some(reason) = self.check_legacy_conflict_now(Instant::now()) {
+            return (false, format!("重连被旧版冲突阻止：{reason}"));
+        }
+
+        if link.state == WifiState::Ready {
+            self.ensure_http_client(link);
+            let Some(http) = self.active_http() else {
+                return (
+                    false,
+                    "已跳过重连：当前已连接目标 Wi-Fi 且无法初始化连通性探针".into(),
+                );
+            };
+            let net_check = probe::check_internet(http);
+            if net_check.online {
+                return (
+                    false,
+                    "已跳过重连：当前已连接到目标校园网且外网在线，无需重连".into(),
+                );
+            }
+            if let Some(reason) = self.check_legacy_conflict_now(Instant::now()) {
+                return (false, format!("重连被旧版冲突阻止：{reason}"));
+            }
+            return match self.wifi.disconnect(&cfg.interface_id, &cfg.wifi_profile) {
+                Ok(WifiActionResult::Issued) => {
+                    self.http = None;
+                    self.emit_history(
+                        Event::Step {
+                            kind: StepKind::WifiDisconnect,
+                            result: StepResult::Issued,
+                            cause: Cause::User,
+                        },
+                        Instant::now(),
+                    );
+                    let wait_deadline = Instant::now() + MANUAL_DISCONNECT_WAIT;
+                    let mut ready_to_connect = false;
+                    loop {
+                        if let Ok(next_link) =
+                            self.wifi.read_link(&cfg.interface_id, &cfg.wifi_profile)
+                            && matches!(
+                                next_link.state,
+                                WifiState::Disconnected | WifiState::OtherProfile(_)
+                            )
+                        {
+                            ready_to_connect = true;
+                            break;
+                        }
+                        if Instant::now() >= wait_deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if ready_to_connect {
+                        if let Some(reason) = self.check_legacy_conflict_now(Instant::now()) {
+                            return (false, format!("重连被旧版冲突阻止：{reason}"));
+                        }
+                        match self
+                            .wifi
+                            .connect(&cfg.interface_id, &cfg.wifi_profile, true)
+                        {
+                            Ok(WifiActionResult::Issued) => {
+                                self.emit_history(
+                                    Event::Step {
+                                        kind: StepKind::WifiReconnect,
+                                        result: StepResult::Issued,
+                                        cause: Cause::User,
+                                    },
+                                    Instant::now(),
+                                );
+                                self.policy.record_wifi_attempt(Instant::now());
+                                (
+                                    true,
+                                    format!(
+                                        "当前已连 Wi-Fi 但外网不可达，已断开并重新请求连接主校园 Wi-Fi：{}",
+                                        cfg.wifi_profile
+                                    ),
+                                )
+                            }
+                            Ok(WifiActionResult::Skipped(why)) => (
+                                true,
+                                format!(
+                                    "已断开异常连接（后续重连已跳过：{why}），守护服务将在下轮自动复检"
+                                ),
+                            ),
+                            Ok(WifiActionResult::Failed(code)) => (
+                                false,
+                                format!("已断开异常连接，但重连调用失败，Win32 错误码 {code}"),
+                            ),
+                            Err(err) => (false, format!("已断开异常连接，但重连调用失败：{err:#}")),
+                        }
+                    } else {
+                        (
+                            true,
+                            format!(
+                                "当前已连 Wi-Fi 但外网不可达，已触发断开重置，正在重新连接主校园 Wi-Fi：{}",
+                                cfg.wifi_profile
+                            ),
+                        )
+                    }
+                }
+                Ok(WifiActionResult::Skipped(why)) => (false, format!("已跳过重连：{why}")),
+                Ok(WifiActionResult::Failed(code)) => {
+                    (false, format!("断开当前异常连接失败，Win32 错误码 {code}"))
+                }
+                Err(err) => (false, format!("断开当前异常连接失败：{err:#}")),
+            };
+        }
+
+        match self
+            .wifi
+            .connect(&cfg.interface_id, &cfg.wifi_profile, true)
+        {
+            Ok(WifiActionResult::Issued) => {
+                self.emit_history(
+                    Event::Step {
+                        kind: StepKind::WifiReconnect,
+                        result: StepResult::Issued,
+                        cause: Cause::User,
+                    },
+                    Instant::now(),
+                );
+                self.policy.record_wifi_attempt(Instant::now());
+                (
+                    true,
+                    format!("已请求连接主校园 Wi-Fi：{}", cfg.wifi_profile),
+                )
+            }
+            Ok(WifiActionResult::Skipped(why)) => (false, format!("已跳过重连：{why}")),
+            Ok(WifiActionResult::Failed(code)) => {
+                (false, format!("重连调用失败，Win32 错误码 {code}"))
+            }
+            Err(err) => (false, format!("重连调用失败：{err:#}")),
+        }
+    }
+
     /// 执行带写前持久化与发包前旧服务即时复核的门户登录。
     fn run_authenticated_login(
         &mut self,
         store: &Store,
         portal_origin: &str,
         creds: &portal::Credentials,
-    ) -> Option<LoginOutcome> {
+    ) -> Option<(LoginOutcome, bool)> {
         let http: &dyn HttpTransport = {
             #[cfg(test)]
             if let Some(mock) = &self.test_http {
@@ -717,6 +950,7 @@ impl MonitorEngine {
 
         let policy = &mut self.policy;
         let legacy_checker = &self.legacy_checker;
+        let mut submitted = false;
         let outcome = portal::login_with_pre_submit(http, portal_origin, creds, || {
             // 写前持久化（Write-Ahead）：凭据发出前必须先可靠落盘 submission_pending = true。
             let pre_state = policy.prepare_pending_submission();
@@ -733,9 +967,37 @@ impl MonitorEngine {
                 store.append_log("ERROR", &msg);
                 return Err(msg);
             }
+            submitted = true;
             Ok(())
         });
-        Some(outcome)
+        Some((outcome, submitted))
+    }
+
+    fn emit_history(&mut self, event: Event, at: Instant) {
+        if let Some(history) = self.history.as_mut() {
+            history.emit(event, at);
+        }
+    }
+
+    fn record_wifi_history(&mut self, kind: StepKind, outcome: &Result<WifiActionResult>) {
+        let result = match outcome {
+            Ok(WifiActionResult::Issued) => StepResult::Issued,
+            Ok(WifiActionResult::Skipped(_)) => StepResult::Skipped,
+            Ok(WifiActionResult::Failed(_)) | Err(_) => StepResult::Failed,
+        };
+        let cause = if result == StepResult::Issued {
+            Cause::Guard
+        } else {
+            Cause::None
+        };
+        self.emit_history(
+            Event::Step {
+                kind,
+                result,
+                cause,
+            },
+            Instant::now(),
+        );
     }
 
     fn persist_guard_state(&mut self) -> bool {
@@ -1269,6 +1531,127 @@ mod tests {
         drop(consumer);
         assert!(!store.reconnect_request_path().exists());
 
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn manual_reconnect_skips_when_already_connected_and_online() {
+        let store = isolated_store("reconnect-online");
+        let connect_calls = Arc::new(AtomicU32::new(0));
+        let disconnect_calls = Arc::new(AtomicU32::new(0));
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: connect_calls.clone(),
+            disconnect_calls: disconnect_calls.clone(),
+        };
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(
+                &crate::policy::PersistedGuardState::default(),
+                Instant::now(),
+            ),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"User-agent: *\nDisallow:\n".to_vec(),
+            })
+        }))));
+
+        let (session, consumer) = store.register_reconnect_consumer().unwrap();
+        engine.reconnect_session = Some(session);
+        let request = store.write_reconnect_request().unwrap();
+        engine.tick(Instant::now());
+
+        let (ok, message) = store.read_reconnect_reply(&request).unwrap().unwrap();
+        assert!(!ok, "在线状态下不应断开重连：{message}");
+        assert!(
+            message.contains("无需重连"),
+            "unexpected message: {message}"
+        );
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 0);
+
+        drop(consumer);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn manual_reconnect_disconnects_and_reconnects_when_connected_but_offline() {
+        struct CyclingWifi {
+            state: Arc<Mutex<WifiState>>,
+            connect_calls: Arc<AtomicU32>,
+            disconnect_calls: Arc<AtomicU32>,
+        }
+        impl WifiBackend for CyclingWifi {
+            fn read_link(&self, _interface_id: &str, _primary_profile: &str) -> Result<WifiLink> {
+                Ok(WifiLink {
+                    state: self.state.lock().unwrap().clone(),
+                    address: Some(Ipv4Addr::new(10, 10, 20, 30)),
+                    if_index: 7,
+                    dns_servers: vec![Ipv4Addr::new(10, 0, 0, 1)],
+                })
+            }
+            fn connect(
+                &self,
+                _interface_id: &str,
+                _profile: &str,
+                _force_reclaim: bool,
+            ) -> Result<WifiActionResult> {
+                self.connect_calls.fetch_add(1, Ordering::SeqCst);
+                *self.state.lock().unwrap() = WifiState::Associating;
+                Ok(WifiActionResult::Issued)
+            }
+            fn disconnect(&self, _interface_id: &str, _profile: &str) -> Result<WifiActionResult> {
+                self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+                *self.state.lock().unwrap() = WifiState::Disconnected;
+                Ok(WifiActionResult::Issued)
+            }
+        }
+
+        let store = isolated_store("reconnect-offline");
+        // 即使关闭自动主动断线兜底，用户显式点击“立即重连”也应打破假死连接。
+        let mut cfg = store.load_config().unwrap().unwrap();
+        cfg.allow_active_disconnect = false;
+        store.save_config(&cfg).unwrap();
+        store.initialize_guard_state().unwrap();
+
+        let connect_calls = Arc::new(AtomicU32::new(0));
+        let disconnect_calls = Arc::new(AtomicU32::new(0));
+        let wifi = CyclingWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: connect_calls.clone(),
+            disconnect_calls: disconnect_calls.clone(),
+        };
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(
+                &crate::policy::PersistedGuardState::default(),
+                Instant::now(),
+            ),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
+            Err(TransportError::TcpUnreachable("offline".into()))
+        }))));
+
+        let (session, consumer) = store.register_reconnect_consumer().unwrap();
+        engine.reconnect_session = Some(session);
+        let request = store.write_reconnect_request().unwrap();
+        engine.tick(Instant::now());
+
+        let (ok, message) = store.read_reconnect_reply(&request).unwrap().unwrap();
+        assert!(ok, "已连 Wi-Fi 但无外网时应执行断开重连：{message}");
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
+        // 手动重连不消耗无人值守自动断线额度。
+        assert_eq!(store.load_guard_state().unwrap().disconnect_attempts, 0);
+
+        drop(consumer);
         let _ = std::fs::remove_dir_all(store.root());
     }
 }

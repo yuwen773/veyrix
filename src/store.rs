@@ -228,6 +228,14 @@ impl Store {
         self.private_dir().join("install-journal.json")
     }
 
+    pub fn has_install_journal(&self) -> Result<bool> {
+        match fs::symlink_metadata(self.install_journal_path()) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub fn reconnect_request_path(&self) -> PathBuf {
         self.private_dir().join("reconnect.req")
     }
@@ -347,11 +355,32 @@ impl Store {
         verify_directory_acl(&self.logs_dir(), true)
     }
 
-    fn verify_file(&self, path: &Path, public_read: bool) -> Result<()> {
+    pub(crate) fn verify_file(&self, path: &Path, public_read: bool) -> Result<()> {
         require_regular_path(path)?;
         if path.try_exists()? && !(cfg!(test) && !self.is_default_production_location()) {
             verify_regular_object(path)?;
             verify_object_acl(path, public_read, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn history_path(&self) -> PathBuf {
+        self.private_dir().join("recovery.sqlite3")
+    }
+
+    pub fn verify_history_files(&self) -> Result<()> {
+        self.verify_runtime_storage()?;
+        for basename in [
+            "recovery.sqlite3",
+            "recovery.sqlite3.bak",
+            "recovery.sqlite3.bak.tmp",
+        ] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                self.verify_file(
+                    &self.private_dir().join(format!("{basename}{suffix}")),
+                    false,
+                )?;
+            }
         }
         Ok(())
     }
@@ -389,11 +418,7 @@ impl Store {
         }
         // 凭据落盘前的强制前置条件：目录已创建、路径非重解析点、ACL 已收紧并验证通过。
         self.prepare_private_storage()?;
-        let mut plain = serde_json::to_vec(creds)?;
-        let res = dpapi_protect_local_machine(&plain);
-        plain.zeroize();
-        let encrypted = res?;
-        atomic_write(&self.cred_path(), &encrypted)
+        atomic_write(&self.cred_path(), &encrypt_credentials(creds)?)
     }
 
     /// 仅校验加密凭据文件是否存在且路径安全（绝不解密明文）。
@@ -416,6 +441,27 @@ impl Store {
             serde_json::from_slice::<Credentials>(&plain).context("解密后的凭据 JSON 解析失败");
         plain.zeroize();
         Ok(Some(parsed?))
+    }
+
+    /// The caller holds the guard-state lock.
+    pub(crate) fn unblock_auth(&self) -> Result<bool> {
+        let mut gs = self
+            .load_guard_state()
+            .context("请先核对并修复守卫状态文件")?;
+        if gs.paused_reason.is_none() && !gs.submission_pending && gs.submission_attempts == 0 {
+            return Ok(false);
+        }
+        gs.unblock_generation = gs
+            .unblock_generation
+            .checked_add(1)
+            .context("解除代际溢出")?;
+        gs.paused_reason = None;
+        gs.submission_pending = false;
+        gs.submission_in_flight = false;
+        gs.submission_attempts = 0;
+        gs.auth_not_before_ms = None;
+        self.save_guard_state(&gs)?;
+        Ok(true)
     }
 
     pub fn load_guard_state(&self) -> Result<PersistedGuardState> {
@@ -852,7 +898,8 @@ impl Store {
     /// 删除整个数据目录（`uninstall --purge`）。必须先通过固定目标/所有权/重解析点校验。
     pub fn purge(&self) -> Result<()> {
         validate_purge_target(&self.root)?;
-        self.verify_runtime_storage()?;
+        let _pins = self.pin_storage()?;
+        self.verify_history_files()?;
         for (dir, public_read) in [
             (self.root.clone(), true),
             (self.private_dir(), false),
@@ -865,6 +912,7 @@ impl Store {
                 }
             }
         }
+        drop(_pins);
         fs::remove_dir_all(&self.root)
             .with_context(|| format!("清理数据目录失败：{}", self.root.display()))
     }
@@ -923,6 +971,16 @@ fn replace_file_win32(src: &Path, dst: &Path) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn encrypt_credentials(creds: &Credentials) -> Result<Vec<u8>> {
+    if creds.username.trim().is_empty() || creds.password.is_empty() {
+        bail!("校园网账号和密码不能为空");
+    }
+    let mut plain = serde_json::to_vec(creds)?;
+    let result = dpapi_protect_local_machine(&plain);
+    plain.zeroize();
+    result
 }
 
 pub fn dpapi_protect_local_machine(plain: &[u8]) -> Result<Vec<u8>> {

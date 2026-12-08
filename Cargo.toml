@@ -1,6 +1,6 @@
 [package]
 name = "veyrix"
-version = "0.2.0"
+version = "0.4.0-rc.1"
 edition = "2024"
 license = "MIT"
 description = "Veyrix — Quietly resilient. 极简 Windows 校园网自愈守护服务与 CLI（CSUST Dr.COM）"
@@ -11,12 +11,16 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 encoding_rs = "0.8"
+getrandom = "0.3"
+rusqlite = { version = "0.39", features = ["bundled"] }
 schannel = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 socket2 = "0.5"
 toml = "0.8"
 url = "2"
+veyrix-proto = { path = "crates/veyrix-proto" }
 windows-service = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 
@@ -34,6 +38,8 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Services",
     "Win32_System_Threading",
@@ -45,3 +51,8 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[workspace]
+members = [".", "crates/veyrix-proto", "desktop/src-tauri"]
+default-members = [".", "crates/veyrix-proto"]
+resolver = "3"

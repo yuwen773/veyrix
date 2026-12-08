@@ -3,3 +3,10 @@
 *.log
 *.dpapi
 *.zip
+
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/gen/
+
+/desktop/src-tauri/payload/
+/desktop/dist-csp/

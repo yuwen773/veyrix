@@ -127,6 +127,10 @@ pub enum Command {
     /// 供 Windows 服务控制管理器 (SCM) 调用的内部入口
     #[command(hide = true)]
     Service,
+    #[command(name = "__history-ipc", hide = true)]
+    HistoryIpc,
+    #[command(name = "__service-reconnect", hide = true)]
+    ServiceReconnect,
 }
 
 #[derive(Subcommand, Debug)]
@@ -212,6 +216,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Uninstall { purge } => scm::uninstall_service(&store, purge),
         Command::Run => service::run_foreground(store),
         Command::Service => service::run_windows_service(),
+        Command::HistoryIpc => crate::history_pipe::cli_request(),
+        Command::ServiceReconnect => crate::reconnect_pipe::cli_request(),
     }
 }
 
@@ -255,6 +261,9 @@ fn cmd_wifi(json: bool) -> Result<()> {
 
 fn cmd_setup(store: &Store) -> Result<()> {
     let _maintenance = InstallLease::acquire()?;
+    if store.has_install_journal()? {
+        bail!("安装事务尚未恢复，请先执行 veyrix install");
+    }
     let profiles = wifi::list_profiles()?;
     if profiles.is_empty() {
         bail!("未找到任何已保存的 Wi-Fi 配置，请先在 Windows 中连接一次校园 Wi-Fi。");
@@ -433,7 +442,7 @@ fn cmd_migrate_state(store: &Store, to_legacy: bool) -> Result<()> {
     if to_legacy {
         scm::require_service_disabled(SERVICE_NAME, true)?;
         scm::require_service_disabled("AutoNetGuard", false)?;
-        if store.install_journal_path().try_exists()? {
+        if store.has_install_journal()? {
             bail!("安装事务尚未恢复，请先执行 veyrix install");
         }
         store.transfer_guard_state_to_legacy(legacy_root)?;
@@ -1222,16 +1231,12 @@ fn apply_config_set_locked(
     validate_config_patch(patch)?;
     let _pins = store.pin_storage()?;
     store.verify_runtime_storage()?;
-    match std::fs::symlink_metadata(store.install_journal_path()) {
-        Ok(_) => {
-            return Err(CliError::new(
-                ErrorCode::LockConflict,
-                "安装事务尚未恢复，请先执行 veyrix install",
-            )
-            .into_anyhow());
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    if store.has_install_journal()? {
+        return Err(CliError::new(
+            ErrorCode::LockConflict,
+            "安装事务尚未恢复，请先执行 veyrix install",
+        )
+        .into_anyhow());
     }
     let mut cfg = store.load_config()?.ok_or_else(config_not_found)?;
     let (changed, warning) = apply_config_patch(&mut cfg, patch, available_profiles)?;
@@ -1276,6 +1281,9 @@ fn cmd_config_set(store: &Store, patch: ConfigPatch, json: bool) -> Result<()> {
 
 fn cmd_set_enabled(store: &Store, enabled: bool) -> Result<()> {
     let _maintenance = InstallLease::acquire()?;
+    if store.has_install_journal()? {
+        bail!("安装事务尚未恢复，请先执行 veyrix install");
+    }
     let _state = store.wait_for_guard_state_lock()?;
     let mut cfg = store
         .load_config()?
@@ -1294,24 +1302,14 @@ fn cmd_set_enabled(store: &Store, enabled: bool) -> Result<()> {
 
 fn cmd_unblock(store: &Store) -> Result<()> {
     let _maintenance = InstallLease::acquire()?;
+    if store.has_install_journal()? {
+        bail!("安装事务尚未恢复，请先执行 veyrix install");
+    }
     let _state = store.wait_for_guard_state_lock()?;
-    let mut gs = store
-        .load_guard_state()
-        .context("请先核对并修复守卫状态文件")?;
-    if gs.paused_reason.is_none() && !gs.submission_pending && gs.submission_attempts == 0 {
+    if !store.unblock_auth()? {
         println!("当前没有认证暂停、待决提交或已使用的提交额度。");
         return Ok(());
     }
-    gs.unblock_generation = gs
-        .unblock_generation
-        .checked_add(1)
-        .context("解除代际溢出")?;
-    gs.paused_reason = None;
-    gs.submission_pending = false;
-    gs.submission_in_flight = false;
-    gs.submission_attempts = 0;
-    gs.auth_not_before_ms = None;
-    store.save_guard_state(&gs)?;
     store.append_log("INFO", "用户已通过 CLI 解除认证暂停。");
     println!("已解除认证暂停，后台服务将在下一轮检测中重新评估。");
     Ok(())
@@ -1319,7 +1317,7 @@ fn cmd_unblock(store: &Store) -> Result<()> {
 
 fn cmd_reconnect(store: &Store) -> Result<()> {
     let _admission = InstallLease::acquire()?;
-    if store.install_journal_path().try_exists()? {
+    if store.has_install_journal()? {
         bail!("安装事务尚未恢复，请先执行 veyrix install");
     }
     match GuardianLease::try_acquire_for_reconnect(store)? {

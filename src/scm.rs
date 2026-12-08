@@ -1,3 +1,5 @@
+mod desktop;
+
 use std::any::Any;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -637,7 +639,7 @@ impl ScmOps for Win32ScmOps<'_> {
 
     fn load_journal(&mut self) -> Result<Option<InstallJournal>> {
         let path = self.store.install_journal_path();
-        if !path.try_exists()? {
+        if !self.store.has_install_journal()? {
             return Ok(None);
         }
         let _pins = self.store.pin_storage()?;
@@ -975,6 +977,8 @@ impl ScmOps for Win32ScmOps<'_> {
     }
 }
 
+pub(crate) use desktop::{enable_guard, resolve_target, verify_current_install};
+
 pub fn install_service(store: &Store, allow_coexist: bool) -> Result<()> {
     if !store.is_default_production_location() {
         bail!("安装服务须使用固定 Veyrix 数据目录");
@@ -1037,7 +1041,7 @@ pub fn uninstall_service(store: &Store, purge_data: bool) -> Result<()> {
         bail!("卸载服务须使用固定 Veyrix 数据目录");
     }
     let _install_lock = InstallLease::acquire()?;
-    if store.install_journal_path().try_exists()? {
+    if store.has_install_journal()? {
         bail!("存在未完成的安装事务，请先执行 install 恢复");
     }
     if purge_data {
