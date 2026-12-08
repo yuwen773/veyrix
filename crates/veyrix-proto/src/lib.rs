@@ -8,16 +8,10 @@ pub use elevated::*;
 pub use history::*;
 pub use reconnect::*;
 
-/// Read-only projection of the public status snapshot. Extra v0.2 snapshot fields
-/// are accepted so the desktop can display status from an existing installation.
+/// Fields the tray reads from public status snapshots, including v0.2 snapshots.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DesktopStatus {
-    pub updated_at: String,
     pub enabled: bool,
-    pub wifi_profile: String,
-    pub wifi_state: String,
     pub direct_online: bool,
-    pub portal_state: String,
     pub paused_reason: Option<String>,
-    pub submission_pending: bool,
 }

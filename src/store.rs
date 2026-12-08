@@ -1518,6 +1518,7 @@ fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use veyrix_proto::DesktopStatus;
 
     fn isolated_dir(tag: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -1525,6 +1526,62 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("veyrix-test-{tag}-{stamp}"))
+    }
+
+    #[test]
+    fn tray_reads_v02_status_snapshot() {
+        let snapshot = br#"{
+            "updated_at": "2026-12-07T09:00:00Z",
+            "state": "Online",
+            "detail": "",
+            "enabled": true,
+            "wifi_profile": "Campus Wi-Fi",
+            "wifi_state": "Ready",
+            "direct_online": true,
+            "dns_failure": false,
+            "connectivity": "Online",
+            "portal_state": "LoggedIn",
+            "paused_reason": null,
+            "submission_pending": false,
+            "total_attempts": 0,
+            "disconnect_attempts": 0,
+            "last_recovery_seconds": null,
+            "last_recovery_at": null,
+            "schema_version": "0.2-experimental"
+        }"#;
+        let tray: DesktopStatus = serde_json::from_slice(snapshot).unwrap();
+        assert!(tray.enabled);
+        assert!(tray.direct_online);
+        assert!(tray.paused_reason.is_none());
+    }
+
+    #[test]
+    fn tray_reads_current_status_snapshot() {
+        let snapshot = StatusSnapshot {
+            updated_at: Utc::now(),
+            state: "Paused".into(),
+            detail: String::new(),
+            enabled: true,
+            wifi_profile: "Campus Wi-Fi".into(),
+            wifi_state: "Ready".into(),
+            direct_online: false,
+            dns_failure: false,
+            connectivity: None,
+            portal_state: "Unknown".into(),
+            paused_reason: Some("Authentication paused".into()),
+            submission_pending: true,
+            total_attempts: 1,
+            disconnect_attempts: 0,
+            last_recovery_seconds: None,
+            last_recovery_at: None,
+            schema_version: Some(crate::json_out::EXPERIMENTAL_SCHEMA_VERSION.into()),
+            effective_config: None,
+        };
+        let bytes = serde_json::to_vec_pretty(&snapshot).unwrap();
+        let tray: DesktopStatus = serde_json::from_slice(&bytes).unwrap();
+        assert!(tray.enabled);
+        assert!(!tray.direct_online);
+        assert_eq!(tray.paused_reason, snapshot.paused_reason);
     }
 
     #[test]

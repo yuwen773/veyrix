@@ -31,7 +31,7 @@ Windows 存在两套工具链 ABI（MSVC 与 GNU），两者生成的 PE 二进�
 
 ## 3. CI 持续集成准入门槛（`.github/workflows/ci.yml`）
 
-向 `master` 或 `main` 推送，以及发起 `pull_request` 时，若涉及业务代码、构建脚本、依赖锁文件或 CI 配置变更，必须全部通过以下三个 Job。仅修改纯文档或官网静态页（`**.md`、`docs/**`、`site/**`、`.github/workflows/pages.yml`、`LICENSE`）时自动跳过全量 Windows 构建；但打标触发 Release（`workflow_call`）或手动触发（`workflow_dispatch`）时始终强制执行完整三轨门禁。
+向 `main` 推送，以及发起 `pull_request` 时，若涉及业务代码、构建脚本、依赖锁文件或 CI 配置变更，必须全部通过以下三个 Job。仅修改纯文档或官网静态页（`**.md`、`docs/**`、`site/**`、`.github/workflows/pages.yml`、`LICENSE`）时自动跳过全量 Windows 构建；但打标触发 Release（`workflow_call`）或手动触发（`workflow_dispatch`）时始终强制执行完整三轨门禁。
 
 ### Job A：`msvc-verify`（权威发行目标门禁）
 1. 校验 `rust-toolchain.toml` 存在，输出 `rustc -Vv` / `cargo -V`。
