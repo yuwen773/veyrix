@@ -1,6 +1,6 @@
 # Veyrix 统一构建、CI 与发行验收规范（Release Spec）
 
-> 文档状态：规范草案（对齐 `c84530c` 中的 `rust-toolchain.toml` 与 `build.rs` 确定性链接）\
+> 文档状态：生效规范（对齐 `v0.4` 双工具链核心 + Tauri 桌面端发行流水线）\
 > 目标：统一本地构建、GitHub Actions CI 与 GitHub Release 的工具链、哈希复现口径与发布准入门槛，杜绝跨 ABI 口径混淆与未验证产物发布。
 
 ---
@@ -31,7 +31,7 @@ Windows 存在两套工具链 ABI（MSVC 与 GNU），两者生成的 PE 二进�
 
 ## 3. CI 持续集成准入门槛（`.github/workflows/ci.yml`）
 
-向 `master` 或 `main` 推送，以及发起 `pull_request` 时，必须全部通过以下两个 Job。Release 也会对标签对应的同一提交调用这两个 Job。
+向 `master` 或 `main` 推送，以及发起 `pull_request` 时，若涉及业务代码、构建脚本、依赖锁文件或 CI 配置变更，必须全部通过以下三个 Job。仅修改纯文档或官网静态页（`**.md`、`docs/**`、`site/**`、`.github/workflows/pages.yml`、`LICENSE`）时自动跳过全量 Windows 构建；但打标触发 Release（`workflow_call`）或手动触发（`workflow_dispatch`）时始终强制执行完整三轨门禁。
 
 ### Job A：`msvc-verify`（权威发行目标门禁）
 1. 校验 `rust-toolchain.toml` 存在，输出 `rustc -Vv` / `cargo -V`。
@@ -53,6 +53,11 @@ Windows 存在两套工具链 ABI（MSVC 与 GNU），两者生成的 PE 二进�
    - 断言两份 `veyrix.exe` **原始 SHA-256 完全一致**。
 4. 校验 PE 内嵌元数据与 `veyrix.exe --version`。
 
+### Job C：`desktop-verify`（桌面端与受信引导门禁）
+1. 安装 Node.js 22 并执行 `npm ci --prefix desktop` 与 `npm run --prefix desktop verify`（TypeScript 类型检查、glisse 隔离检查、Vitest、前端构建与体积校验）。
+2. 执行 `cargo test -p veyrix-desktop --locked --features trusted-bootstrap` 与 `cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap --all-targets -- -D warnings`。
+3. 构建 MSVC Release 核心，调用 `desktop/scripts/package-release.ps1` 完成 `veyrix-bootstrap.exe` 的 `dumpbin /loadconfig` System32 依赖标志校验、当前用户 NSIS 安装包与便携 ZIP 试打包。
+
 ---
 
 ## 4. Release 正式发布准入门槛（`.github/workflows/release.yml`）
@@ -63,18 +68,20 @@ Windows 存在两套工具链 ABI（MSVC 与 GNU），两者生成的 PE 二进�
    - Git Tag 去掉前缀 `v` 后必须严格等于 `Cargo.toml` 的 `package.version`。
    - 构建产物的 PE `ProductVersion` 必须等于 `Cargo.toml` 版本，`FileVersion` 必须等于 `<major>.<minor>.<patch>.0`。
 2. **完整质量与安全门禁**：
-   - 复用第 3 节的完整 CI。`msvc-verify` 与 `gnu-verify` 均通过后才进入发布构建。
+   - 复用第 3 节的完整 CI。`msvc-verify`、`gnu-verify` 与 `desktop-verify` 均通过后才进入发布构建。
    - 核对检出工作树在构建前及上传前均无修改或未跟踪文件。
 3. **双构建原始哈希一致断言**：
    - 使用 `x86_64-pc-windows-msvc` 执行两次干净 Release 构建（`target/rel-msvc-a`、`target/rel-msvc-b`），原始 SHA-256 不一致则立即失败退出。
 4. **品牌资产完整性核对**：
    - `.github/release-brand-assets.txt` 锁定 `assets/brand/` 完整清单及随发布核对的文档。实际跟踪的品牌资产路径必须与清单一致，且清单中的每个文件都必须存在、非空，并且是普通文件。
 5. **标准发行产物清单**：
-   - `veyrix-v<VERSION>-x86_64-pc-windows-msvc.zip`（包含 `veyrix.exe`、`README.md`、`LICENSE`）
-   - `veyrix-v<VERSION>-x86_64-pc-windows-msvc.exe`（独立可执行文件副本，便于直接校验下载）
-   - `SHA256SUMS.txt`（包含上述 zip 与 exe 的小写 SHA-256，标准 `<hash>  <filename>` 格式）
+   - `veyrix-v<VERSION>-x86_64-pc-windows-msvc.zip`（纯核心包：包含 `veyrix.exe`、`README.md`、`LICENSE`）
+   - `veyrix-v<VERSION>-x86_64-pc-windows-msvc.exe`（独立核心可执行文件副本，便于直接校验下载）
+   - `Veyrix_<VERSION>_x64-setup.exe`（当前用户 NSIS 桌面安装包）
+   - `veyrix-desktop-portable-x64.zip`（桌面便携版，内含 `veyrix-desktop.exe` 与 `payload\`）
+   - `SHA256SUMS.txt`（包含上述 4 份产物的小写 SHA-256，标准 `<hash>  <filename>` 格式）
 6. **预发布自动识别**：
-   - 版本带预发布后缀（如 `v0.2.0-rc.1`）自动标记 GitHub Release 为 `Prerelease`；正式版须在隔离实机验收与独立复审确认 GO 后方可打正式 Tag。
+   - 版本带预发布后缀（如 `v0.4.0-rc.1`）自动标记 GitHub Release 为 `Prerelease`；正式版须在隔离实机验收与独立复审确认 GO 后方可打正式 Tag。
 
 ---
 

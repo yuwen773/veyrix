@@ -18,7 +18,7 @@ use crate::wifi::WifiLink;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 512 * 1024;
-const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(450);
 const UDP_DNS_BLOCK_BACKOFF: Duration = Duration::from_secs(30);
 /// 跨厂商公共 DoH IPv4 端点（均由 SChannel 验证指定服务身份，绝不关闭 TLS 校验）。
@@ -155,6 +155,12 @@ pub(crate) struct TierOutcome {
     pub udp_failed: bool,
 }
 
+pub(crate) fn is_campus_local_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    normalized.to_ascii_lowercase().ends_with(".csust.edu.cn")
+        || normalized.eq_ignore_ascii_case("csust.edu.cn")
+}
+
 /// 纯编排：Tier1 绑定网卡 UDP:53 → Tier2 系统解析（剔除 Fake-IP）→ Tier3 绑定网卡 DoH。
 /// 解析阶段的任何失败都归为 `TransportError::Dns`，绝不冒充“链路/门户故障”，
 /// 这样策略层才能把纯 DNS 故障与真实断网区分开。
@@ -168,13 +174,7 @@ pub(crate) fn resolve_with_tiers(
     let mut last_err = String::from("无可用 DNS 响应");
     let mut udp_attempted = false;
 
-    let local_only = host
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-        .ends_with(".csust.edu.cn")
-        || host
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case("csust.edu.cn");
+    let local_only = is_campus_local_host(host);
     if (local_only || !skip_udp) && !udp_servers.is_empty() {
         for &dns in udp_servers.iter().take(2) {
             let Ok(remaining) = remaining_until(deadline) else {
@@ -306,11 +306,16 @@ impl DirectHttpClient {
             return Ok(vec![ip]);
         }
         let key = host.to_ascii_lowercase();
+        let mut stale_campus_addrs = None;
         if let Ok(cache) = self.dns_cache.lock()
             && let Some((until, addrs)) = cache.get(&key)
-            && *until > Instant::now()
         {
-            return Ok(addrs.clone());
+            if *until > Instant::now() {
+                return Ok(addrs.clone());
+            }
+            if is_campus_local_host(host) && !addrs.is_empty() {
+                stale_campus_addrs = Some(addrs.clone());
+            }
         }
 
         let now = Instant::now();
@@ -319,14 +324,30 @@ impl DirectHttpClient {
             .lock()
             .map(|backoff| backoff.active(now))
             .unwrap_or(false);
-        let outcome = resolve_with_tiers(self, host, deadline, skip_udp, &self.dns_servers);
+        // 若已有同关联校园旧 IP，限制本次刷新 DNS 的预算，确保校园 DNS 超时后仍留足时间执行 TCP/TLS 探测。
+        let dns_deadline = if stale_campus_addrs.is_some() {
+            deadline.min(now + Duration::from_millis(900))
+        } else {
+            deadline
+        };
+        let outcome = resolve_with_tiers(self, host, dns_deadline, skip_udp, &self.dns_servers);
         if outcome.udp_failed
             && let Ok(mut backoff) = self.dns_backoff.lock()
         {
             backoff.note_udp_failure(Instant::now());
         }
-        let addrs = outcome.result?;
-        Ok(self.cache_dns(key, addrs))
+        match outcome.result {
+            Ok(addrs) => Ok(self.cache_dns(key, addrs)),
+            Err(err) => {
+                // 仅限当前同一 Wi-Fi 关联上已通过校园 DNS 解析过的校园主机：
+                // 当链路假死导致校园 DNS 也超时时，复用同关联旧 IP 以便直接探测 TCP/TLS（仍校验证书域名），
+                // 既不回退公网 DoH，也不会把真链路黑洞掩盖成单纯 DNS 错误。
+                if let Some(addrs) = stale_campus_addrs {
+                    return Ok(addrs);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn cache_dns(&self, key: String, addrs: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
@@ -1598,5 +1619,43 @@ mod tests {
             .acquire(Direction::Outbound)
             .expect("SChannel 客户端协议凭据应可在离线环境获取");
         drop(cred);
+    }
+
+    #[test]
+    fn campus_host_falls_back_to_stale_same_link_cache_only_for_campus_domain() {
+        let client = DirectHttpClient {
+            local_ip: Ipv4Addr::new(10, 10, 20, 30),
+            if_index: 7,
+            dns_servers: vec![],
+            dns_cache: Mutex::new(HashMap::from([
+                (
+                    "login.csust.edu.cn".into(),
+                    (
+                        Instant::now() - Duration::from_secs(5),
+                        vec![Ipv4Addr::new(10, 255, 255, 10)],
+                    ),
+                ),
+                (
+                    "www.baidu.com".into(),
+                    (
+                        Instant::now() - Duration::from_secs(5),
+                        vec![Ipv4Addr::new(180, 101, 50, 188)],
+                    ),
+                ),
+            ])),
+            dns_backoff: Mutex::new(DnsBackoff::default()),
+        };
+
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            client
+                .resolve_host("login.csust.edu.cn", expired_deadline)
+                .unwrap(),
+            vec![Ipv4Addr::new(10, 255, 255, 10)]
+        );
+        assert!(matches!(
+            client.resolve_host("www.baidu.com", expired_deadline),
+            Err(TransportError::Dns(_))
+        ));
     }
 }

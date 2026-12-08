@@ -1,5 +1,8 @@
 mod cli;
 mod diag_export;
+mod elevated_worker;
+mod history;
+mod history_pipe;
 mod interlock;
 mod json_out;
 mod net;
@@ -7,8 +10,10 @@ mod policy;
 mod portal;
 mod power;
 mod probe;
+mod reconnect_pipe;
 mod scm;
 mod service;
+mod service_pipe;
 mod store;
 mod wifi;
 
@@ -17,6 +22,16 @@ use clap::{Parser, error::ErrorKind};
 use crate::json_out::{CliError, ErrorCode};
 
 fn main() {
+    let mut worker_args = std::env::args_os().skip(1);
+    if worker_args.next().as_deref() == Some(std::ffi::OsStr::new("__elevated-ipc")) {
+        let id = worker_args.next();
+        let allowed = worker_args.next().is_none()
+            && id
+                .as_ref()
+                .and_then(|id| id.to_str())
+                .is_some_and(|id| elevated_worker::run(id).is_ok());
+        std::process::exit(i32::from(!allowed));
+    }
     let args = cli::Cli::try_parse().unwrap_or_else(|err| {
         if !matches!(
             err.kind(),

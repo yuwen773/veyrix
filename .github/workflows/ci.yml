@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+      - 'LICENSE'
   workflow_dispatch:
   workflow_call:
 
@@ -118,3 +130,35 @@ jobs:
 
       - name: Verify embedded VERSIONINFO and CLI version (GNU target)
         run: ./.github/scripts/Test-ReleaseBinary.ps1 -Path target/ci-gnu-a/x86_64-pc-windows-gnu/release/veyrix.exe
+
+  desktop-verify:
+    name: Verify desktop (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Set up pinned Rust and Windows SDK
+        run: |
+          rustup show active-toolchain
+          ./.github/scripts/Set-MsvcResourceCompiler.ps1
+      - name: Install locked frontend dependencies
+        run: npm ci --prefix desktop
+      - name: Verify frontend and desktop host
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run --prefix desktop verify
+          cargo test -p veyrix-desktop --locked --features trusted-bootstrap
+          cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap --all-targets -- -D warnings
+      - name: Trial package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $coreTarget = Join-Path $env:RUNNER_TEMP 'veyrix-core'
+          cargo build --release --locked -p veyrix --target x86_64-pc-windows-msvc --target-dir $coreTarget
+          ./desktop/scripts/package-release.ps1 -CorePath (Join-Path $coreTarget 'x86_64-pc-windows-msvc/release/veyrix.exe') -OutputDirectory (Join-Path $env:RUNNER_TEMP 'veyrix-desktop-check')

@@ -1,0 +1,32 @@
+{
+  "name": "veyrix-desktop",
+  "version": "0.4.0-rc.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "build:csp-spike": "vite build --mode csp-spike --outDir dist-csp",
+    "typecheck": "tsc --noEmit",
+    "check:isolation": "node scripts/check-glisse-isolation.mjs",
+    "check:size": "node scripts/check-bundle-size.mjs",
+    "test": "vitest run",
+    "verify": "npm run typecheck && npm run check:isolation && npm run test && npm run build && npm run check:size",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "glisse": "^1.0.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.0.0",
+    "lucide-react": "^1.88.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

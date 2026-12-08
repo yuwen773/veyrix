@@ -33,16 +33,21 @@ pub struct Observation {
 }
 
 /// 主动断线兜底的独立准入条件：
-/// 严禁仅凭 DNS 失败、混合失败、DNS 成功后的 TLS/HTTP 失败或单点 IP 不可达就断开 Wi-Fi。
+/// 严禁仅凭纯 DNS 故障（公网 IP 仍可达）、DNS 成功后的 TLS/HTTP 失败、无门户佐证的异常或单点 IP 不可达就断开 Wi-Fi。
 /// 必须同时满足：
 /// 1) Wi-Fi 已就绪且外网不在线；
-/// 2) 全部外网探针均越过 DNS 且表现为传输不可达（Timeout / Connect）；
-/// 3) 全部无域名公网 IP 存活探针也不可达（排除单域名或局部路由故障）；
+/// 2) 外网探测未出现 DNS 成功后的 HTTP/TLS 响应（允许 `TransportUnreachable`，以及黑洞期间外网 DNS 缓存过期后退化出的 `MixedFailure` / `ConnectivityUnknown`）；
+/// 3) 全部无域名公网 IP 存活探针均确认 TCP 不可达（排除纯 DNS / WFP 53 拦截与局部路由故障）；
 /// 4) 具备门户侧独立佐证：门户已登录（数据面黑洞）或门户自身同样传输不可达。
 pub fn is_active_disconnect_admitted(obs: &Observation) -> bool {
     obs.wifi == WifiState::Ready
         && !obs.direct_online
-        && obs.connectivity == ConnectivityKind::TransportUnreachable
+        && matches!(
+            obs.connectivity,
+            ConnectivityKind::TransportUnreachable
+                | ConnectivityKind::ConnectivityUnknown
+                | ConnectivityKind::MixedFailure
+        )
         && obs.ip_liveness_reachable == Some(false)
         && (obs.portal == PortalState::LoggedIn || obs.portal_transport_unreachable)
 }
@@ -534,7 +539,6 @@ impl RecoveryPolicy {
                 && pending.recheck_count >= 2
                 && cfg.has_credentials
                 && !self.is_paused()
-                && !obs.connectivity.is_dns_unresolved()
             {
                 return Decision {
                     action: RecoveryAction::Authenticate,
@@ -569,8 +573,9 @@ impl RecoveryPolicy {
             };
         }
 
-        // 6. 明确需要登录：执行 Dr.COM 认证。DNS 未解决时提交没有意义，先不发包。
-        if obs.portal == PortalState::NeedsLogin && !obs.connectivity.is_dns_unresolved() {
+        // 6. 明确需要登录：执行 Dr.COM 认证。
+        // 门户走校园本地 DNS；外网 DNS 在未认证状态下本就可能被网关拦截，不能据此阻止登录。
+        if obs.portal == PortalState::NeedsLogin {
             self.clear_stalled();
             if self.auth_attempts >= SUBMISSION_MAX_PER_OUTAGE {
                 let reason =
@@ -601,44 +606,40 @@ impl RecoveryPolicy {
             };
         }
 
-        // 7. DNS 故障 / 连通性未知 / 混合失败 / DNS 成功但 HTTP 或 TLS 失败：
-        //    一律不具备物理链路假死证据，绝不累计卡死窗口，绝不主动断线或消耗断线额度。
-        if obs.connectivity.is_dns_unresolved() {
-            self.clear_stalled();
-            let reason = match obs.connectivity {
-                ConnectivityKind::DnsFailure => {
-                    "DNS 解析故障（IP 链路可达）：不计入断网判定，保留主动断线额度"
-                }
-                ConnectivityKind::ConnectivityUnknown => {
-                    "DNS 全部失败且连通性未知：无独立链路假死证据，保留主动断线额度"
-                }
-                ConnectivityKind::MixedFailure => {
-                    "DNS 与传输混合异常：结论不充分，保留主动断线额度"
-                }
-                _ => unreachable!(),
-            };
-            return Decision {
-                action: RecoveryAction::None,
-                reason: reason.into(),
-                recovered_after_secs: None,
-                persisted_changed: false,
-            };
-        }
-
-        if obs.connectivity == ConnectivityKind::HttpOrTlsFailure {
-            self.clear_stalled();
-            return Decision {
-                action: RecoveryAction::None,
-                reason: "DNS 已解析但 HTTP/TLS 响应异常：不视为物理链路假死，保留主动断线额度"
-                    .into(),
-                recovered_after_secs: None,
-                persisted_changed: false,
-            };
-        }
-
-        // 8. 主动断线兜底必须满足独立准入条件（全外网传输不可达 + 无域名双 IP 均不可达 + 门户黑洞佐证）。
+        // 7. 若未满足双 IP + 门户独立黑洞准入条件，则按细分类保留额度、绝不累计卡死窗口。
         if !is_active_disconnect_admitted(obs) {
             self.clear_stalled();
+            if obs.connectivity.is_dns_unresolved() {
+                let reason = match obs.connectivity {
+                    ConnectivityKind::DnsFailure => {
+                        "DNS 解析故障（IP 链路可达）：不计入断网判定，保留主动断线额度"
+                    }
+                    ConnectivityKind::ConnectivityUnknown => {
+                        "DNS 全部失败且连通性未知：无独立链路假死证据，保留主动断线额度"
+                    }
+                    ConnectivityKind::MixedFailure => {
+                        "DNS 与传输混合异常：结论不充分，保留主动断线额度"
+                    }
+                    _ => unreachable!(),
+                };
+                return Decision {
+                    action: RecoveryAction::None,
+                    reason: reason.into(),
+                    recovered_after_secs: None,
+                    persisted_changed: false,
+                };
+            }
+
+            if obs.connectivity == ConnectivityKind::HttpOrTlsFailure {
+                return Decision {
+                    action: RecoveryAction::None,
+                    reason: "DNS 已解析但 HTTP/TLS 响应异常：不视为物理链路假死，保留主动断线额度"
+                        .into(),
+                    recovered_after_secs: None,
+                    persisted_changed: false,
+                };
+            }
+
             return Decision {
                 action: RecoveryAction::None,
                 reason: "外网异常但未满足主动断线独立准入条件（IP 存活仍可达或缺少门户黑洞佐证），继续观察"
@@ -1014,22 +1015,30 @@ mod tests {
                 Some(true),
                 false,
             ),
-            // OPEN-001：三级 DNS 全失败且无域名 IP 也不可达 -> 连通性未知，绝不主动断线
+            // OPEN-001：三级 DNS 全失败且缺少门户黑洞佐证 -> 连通性未知，绝不主动断线
             obs(
                 WifiState::Ready,
                 false,
                 PortalState::Unknown,
                 ConnectivityKind::ConnectivityUnknown,
                 Some(false),
-                true,
+                false,
             ),
-            // 混合失败：部分 DNS、部分传输/TLS -> 绝不主动断线
+            // 混合失败：部分 DNS、部分传输/TLS（或无域名 IP 仍可达） -> 绝不主动断线
             obs(
                 WifiState::Ready,
                 false,
                 PortalState::Unknown,
                 ConnectivityKind::MixedFailure,
                 None,
+                false,
+            ),
+            obs(
+                WifiState::Ready,
+                false,
+                PortalState::LoggedIn,
+                ConnectivityKind::MixedFailure,
+                Some(true),
                 false,
             ),
             // DNS 已解析但 HTTP/TLS 失败 -> 不视为物理链路假死，绝不主动断线
@@ -1379,5 +1388,77 @@ mod tests {
         let d_reset = p.decide(&online, &cfg, t0 + Duration::from_secs(100));
         assert!(d_reset.persisted_changed);
         assert_eq!(p.disconnect_attempts, 0);
+    }
+
+    #[test]
+    fn portal_needs_login_authenticates_even_when_public_dns_fails() {
+        let t0 = Instant::now();
+        let mut p = RecoveryPolicy::new(&PersistedGuardState::default(), t0);
+        let cfg = default_cfg();
+
+        for connectivity in [
+            ConnectivityKind::ConnectivityUnknown,
+            ConnectivityKind::MixedFailure,
+            ConnectivityKind::DnsFailure,
+        ] {
+            let sample = obs(
+                WifiState::Ready,
+                false,
+                PortalState::NeedsLogin,
+                connectivity,
+                Some(false),
+                false,
+            );
+            let d = p.decide(&sample, &cfg, t0 + Duration::from_secs(2));
+            assert_eq!(
+                d.action,
+                RecoveryAction::Authenticate,
+                "门户明确返回 NeedsLogin 时，外网 {connectivity:?} 不应阻止认证提交"
+            );
+        }
+    }
+
+    #[test]
+    fn blackhole_survives_dns_cache_expiration_across_stalled_window() {
+        let t0 = Instant::now();
+        let mut p = RecoveryPolicy::new(&PersistedGuardState::default(), t0);
+        let cfg = default_cfg();
+
+        // 复现真实断网过程：首轮双外网命中缓存为 TransportUnreachable，随后缓存逐个过期退化为
+        // MixedFailure -> ConnectivityUnknown，但双公网 IP 均确认不可达且门户佐证黑洞。
+        let round1 = obs(
+            WifiState::Ready,
+            false,
+            PortalState::LoggedIn,
+            ConnectivityKind::TransportUnreachable,
+            Some(false),
+            false,
+        );
+        let round2 = obs(
+            WifiState::Ready,
+            false,
+            PortalState::LoggedIn,
+            ConnectivityKind::MixedFailure,
+            Some(false),
+            false,
+        );
+        let round3 = obs(
+            WifiState::Ready,
+            false,
+            PortalState::Unknown,
+            ConnectivityKind::ConnectivityUnknown,
+            Some(false),
+            true,
+        );
+
+        assert_eq!(p.decide(&round1, &cfg, t0).action, RecoveryAction::None);
+        assert_eq!(
+            p.decide(&round2, &cfg, t0 + Duration::from_secs(15)).action,
+            RecoveryAction::None
+        );
+        assert_eq!(
+            p.decide(&round3, &cfg, t0 + Duration::from_secs(30)).action,
+            RecoveryAction::DisconnectWifi
+        );
     }
 }

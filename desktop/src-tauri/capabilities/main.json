@@ -1,0 +1,12 @@
+{
+  "identifier": "main-local",
+  "description": "Veyrix local window and progress events",
+  "windows": [
+    "main",
+    "tray-menu"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
