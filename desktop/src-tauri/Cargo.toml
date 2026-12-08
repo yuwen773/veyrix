@@ -1,0 +1,49 @@
+[package]
+name = "veyrix-desktop"
+version = "0.4.0-rc.1"
+edition = "2024"
+license = "MIT"
+publish = false
+default-run = "veyrix-desktop"
+
+[features]
+csp-spike = []
+trusted-bootstrap = []
+
+[[bin]]
+name = "veyrix-bootstrap"
+path = "src/bin/veyrix-bootstrap.rs"
+required-features = ["trusted-bootstrap"]
+
+[build-dependencies]
+sha2 = "0.11"
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+veyrix-proto = { path = "../../crates/veyrix-proto" }
+zeroize = "1"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
