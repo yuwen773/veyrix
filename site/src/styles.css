@@ -577,16 +577,19 @@ button {
 }
 
 .bench-segment {
-  flex: 1 1 480px;
+  flex: 0 1 auto;
 }
 
-.bench-segment .lg-segment {
-  width: 100%;
+.bench-segment .lg-segmented {
+  --lg-tab-width: 112px;
 }
 
-.lg-segment button,
-.lg-segment [role="radio"],
-.lg-segment [role="tab"] {
+.cmd-panel .lg-segmented {
+  --lg-tab-width: 108px;
+  align-self: flex-start;
+}
+
+.lg-segmented :is(.lg-tab, .lg-tab-copy) {
   white-space: nowrap;
 }
 
@@ -643,21 +646,6 @@ button {
   gap: 14px;
 }
 
-.trace-rail::before {
-  content: "";
-  position: absolute;
-  left: 35px;
-  top: 40px;
-  bottom: 40px;
-  width: 1.5px;
-  background: linear-gradient(
-    to bottom,
-    var(--accent),
-    light-dark(rgb(104 59 162 / 0.3), rgb(184 146 240 / 0.42))
-  );
-  z-index: 0;
-}
-
 .trace-node {
   position: relative;
   z-index: 1;
@@ -670,6 +658,17 @@ button {
   background: light-dark(rgb(255 253 251 / 0.9), rgb(30 23 46 / 0.9));
   border: 1px solid light-dark(rgb(255 255 255 / 0.9), rgb(214 184 246 / 0.2));
   transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+
+.trace-node:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 34px;
+  top: calc(100% + 1px);
+  height: 14px;
+  width: 1.5px;
+  background: light-dark(rgb(104 59 162 / 0.42), rgb(184 146 240 / 0.48));
+  pointer-events: none;
 }
 
 .trace-node[data-tone="ok"] {
@@ -952,6 +951,8 @@ button {
   font-family: var(--font-mono);
   font-size: 0.84rem;
   line-height: 1.66;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(232 225 247 / 0.28) transparent;
 }
 
 .copy-status {

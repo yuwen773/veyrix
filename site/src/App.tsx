@@ -224,20 +224,22 @@ function buildScenario(id: ScenarioId, allowActiveDisconnect: boolean): Scenario
 const COMMANDS: Record<CmdId, { label: string; text: string }> = {
   install: {
     label: 'PowerShell (管理员终端)',
-    text: `& ".\\veyrix.exe" setup
+    text: `$exe = "C:\\Program Files\\Veyrix\\veyrix.exe"
+& ".\\veyrix.exe" setup
 & ".\\veyrix.exe" install
-& "C:\\Program Files\\Veyrix\\veyrix.exe" config set --allow-active-disconnect true
-& "C:\\Program Files\\Veyrix\\veyrix.exe" status`,
+& $exe config set --allow-active-disconnect true
+& $exe status`,
   },
   diagnose: {
     label: 'PowerShell (普通终端只读诊断)',
-    text: `& "C:\\Program Files\\Veyrix\\veyrix.exe" diagnose
-& "C:\\Program Files\\Veyrix\\veyrix.exe" logs -n 50`,
+    text: `$exe = "C:\\Program Files\\Veyrix\\veyrix.exe"
+& $exe diagnose
+& $exe logs -n 50`,
   },
   verify: {
     label: 'PowerShell (核验下载哈希)',
     text: `Get-Content SHA256SUMS.txt
-Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.0-rc.1_x64-setup.exe" | Format-List`,
+Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.0-rc.1_x64-setup.exe"`,
   },
 }
 
@@ -249,9 +251,9 @@ const SCENARIO_ITEMS = [
 ]
 
 const CMD_ITEMS = [
-  { value: 'install', label: '安装并开启兜底' },
+  { value: 'install', label: '安装服务' },
   { value: 'diagnose', label: '只读诊断' },
-  { value: 'verify', label: '核验 SHA-256' },
+  { value: 'verify', label: '核验哈希' },
 ]
 
 export function App() {
@@ -680,7 +682,11 @@ export function App() {
         <section id="deploy" className="band">
           <div className="wrap deploy-grid">
             <div className="deploy-copy">
-              <h2 className="section-heading">三分钟部署，把断网焦虑交给后台。</h2>
+              <h2 className="section-heading">
+                三分钟部署，
+                <br />
+                断网焦虑交给后台。
+              </h2>
               <p>
                 所有发行产物均附带统一 SHA-256 校验清单。零遥测、零静默更新，配置、加密凭据与 14 日恢复记录全部留在你的本机。
               </p>
