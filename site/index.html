@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Veyrix · 无声守护，自然恢复</title>
+  <meta name="description" content="面向 Windows 的原生 Rust 校园网后台自愈守护服务与轻量桌面端。硬绑定物理 Wi-Fi 网卡绕过 TUN 干扰，断链与认证失效自动恢复。" />
+  <link rel="icon" type="image/svg+xml" href="assets/brand/logo.svg" />
+  <link rel="icon" href="favicon.ico" sizes="any" />
+  <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand-link" href="#top" aria-label="Veyrix 首页">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-horizontal-dark.svg" />
+          <img class="brand-lockup" src="assets/brand/lockup-horizontal.svg" alt="Veyrix" width="128" height="28" />
+        </picture>
+      </a>
+
+      <nav aria-label="主导航">
+        <ul class="nav-links">
+          <li><a href="#capabilities">核心能力</a></li>
+          <li><a href="#editions">双形态</a></li>
+          <li><a href="#healing-flow">自愈闭环</a></li>
+          <li><a href="#quickstart">快速上手</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-primary btn-sm" href="https://github.com/yuwen773/veyrix/releases">
+          <i class="ph ph-download-simple" aria-hidden="true"></i>
+          下载发行版
+        </a>
+        <button id="menu-toggle" class="menu-toggle" type="button" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mobile-drawer">
+          <i class="ph ph-list" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer">
+    <ul>
+      <li><a href="#capabilities">核心能力</a></li>
+      <li><a href="#editions">双形态</a></li>
+      <li><a href="#healing-flow">自愈闭环</a></li>
+      <li><a href="#quickstart">快速上手</a></li>
+    </ul>
+    <a class="btn btn-primary" href="https://github.com/yuwen773/veyrix/releases">下载发行版</a>
+  </div>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy reveal is-visible">
+          <p class="eyebrow">WINDOWS 校园网自愈守护</p>
+          <h1 class="hero-title">断网无感重连，<br />后台静默守护。</h1>
+          <p class="hero-sub">纯 Rust 原生 Windows 守护服务与轻量桌面端。硬绑定物理网卡绕过 TUN，断链与认证失效自动恢复。</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="https://github.com/yuwen773/veyrix/releases">
+              <i class="ph ph-download-simple" aria-hidden="true"></i>
+              下载发行版
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/yuwen773/veyrix">
+              <i class="ph ph-github-logo" aria-hidden="true"></i>
+              查看源码
+            </a>
+          </div>
+        </div>
+
+        <figure class="hero-media reveal is-visible">
+          <img src="assets/hero-studio.jpg" alt="运行 Veyrix 的 Windows 笔记本电脑静置在极简桌面环境中" width="1280" height="720" />
+        </figure>
+      </div>
+    </section>
+
+    <section id="capabilities" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <h2 class="section-title">只做一件事，把它做到可靠。</h2>
+          <p class="section-desc">剔除与断网恢复无关的冗余模块，把全部工程精力集中在物理链路隔离、防误判状态机与最小权限安全边界。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-feature reveal">
+            <img class="bento-feature-media" src="assets/signal-prism.jpg" alt="穿透光学棱镜的直连信号光束象征物理网卡硬绑定" width="1280" height="720" loading="lazy" />
+            <div class="bento-feature-body">
+              <h3>物理网卡硬绑定，绕过 TUN 代理干扰</h3>
+              <p>所有外网探针与校园门户请求均通过 IP_UNICAST_IF 与源地址绑定直出目标 Wi-Fi，搭配三级 DNS 与跨厂商 HTTPS DoH，开启 Mihomo 或 nekotun 时仍能准确识别真实校园网状态。</p>
+            </div>
+          </article>
+
+          <article class="bento-card bento-tint reveal">
+            <span class="bento-icon" aria-hidden="true"><i class="ph ph-wifi-high"></i></span>
+            <div>
+              <h3>外网断链也不阻塞门户登录</h3>
+              <p>校园门户始终走目标 Wi-Fi 本地校园 DNS，绝不回退公网解析。即使未认证时公网 DNS 与公网 IP 全部被网关阻断，仍持续检查门户并第一时间完成自动认证。</p>
+            </div>
+            <div class="bento-meta">
+              <span class="chip">Split DNS</span>
+              <span class="chip">Dr.COM</span>
+              <span class="chip">热点礼让</span>
+            </div>
+          </article>
+
+          <article class="bento-card bento-subtle reveal">
+            <span class="bento-icon" aria-hidden="true"><i class="ph ph-shield-check"></i></span>
+            <div>
+              <h3>最小暴露凭据与防锁死闸门</h3>
+              <p>密码仅经 Windows DPAPI 加密写入 SYSTEM 与 Administrators 独占目录，内存中即时零化。发包前先写前落盘，明确拒绝立即安全暂停，不反复试错锁号。</p>
+            </div>
+            <div class="bento-meta">
+              <span class="chip">DPAPI</span>
+              <span class="chip">Protected DACL</span>
+              <span class="chip">WAL</span>
+            </div>
+          </article>
+
+          <article class="bento-card bento-plain reveal">
+            <span class="bento-icon" aria-hidden="true"><i class="ph ph-activity"></i></span>
+            <div>
+              <h3>六态连通性分类，杜绝误断线与假死卡顿</h3>
+              <p>严格区分纯 DNS 故障、HTTP/TLS 瞬时抖动与真实链路黑洞。仅在双无域名公网 IP 均确认 TCP 不可达且具备门户侧独立佐证时才计入 30 秒假死窗口，配合 3 次额度与 120 秒冷却避免断线风暴。</p>
+            </div>
+            <div class="bento-meta">
+              <span class="chip">223.5.5.5</span>
+              <span class="chip">1.1.1.1</span>
+              <span class="chip">30s / 3 轮准入</span>
+              <span class="chip">120s 冷却</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="editions" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <h2 class="section-title">双形态正交，按需选择。</h2>
+          <p class="section-desc">后台守护核心永远保持纯 Rust 零 WebView2 依赖。你可以只装单一可执行文件，也可以搭配轻量桌面外壳获得托盘与 14 日恢复视图。</p>
+        </div>
+
+        <div class="edition-grid">
+          <article class="edition-panel edition-panel--featured reveal">
+            <div class="edition-top">
+              <div>
+                <h3>桌面客户端 + 紧凑托盘</h3>
+                <p class="edition-subtitle">面向日常桌面用户的 Tauri 2 + React 独立外壳</p>
+              </div>
+              <span class="bento-icon" aria-hidden="true"><i class="ph ph-app-window"></i></span>
+            </div>
+            <ul class="edition-points">
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>首次向导配置主 Wi-Fi 与凭据，仅需批准一次 UAC 授权。</span></li>
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>关闭窗口后自动回收 WebView2 渲染进程，托盘常驻内存约 2 至 3 MiB。</span></li>
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>内置 14 日恢复趋势、守护时间线、结构化日志与一键受控重连。</span></li>
+            </ul>
+            <div class="artifact-box">
+              <span>当前用户安装版 / 便携版</span>
+              <code>Veyrix_0.4.0-rc.1_x64-setup.exe</code>
+              <code>veyrix-desktop-portable-x64.zip</code>
+            </div>
+          </article>
+
+          <article class="edition-panel reveal">
+            <div class="edition-top">
+              <div>
+                <h3>纯核心 CLI + Windows 服务</h3>
+                <p class="edition-subtitle">零运行时依赖的单一原生可执行文件</p>
+              </div>
+              <span class="bento-icon" aria-hidden="true"><i class="ph ph-terminal-window"></i></span>
+            </div>
+            <ul class="edition-points">
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>开机停留在 Windows 登录界面即以系统服务运行，无需用户登录桌面。</span></li>
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>提供只读 diagnose、脱敏导出、局部策略 config set 与完整 SCM 快照回滚。</span></li>
+              <li><i class="ph ph-check-circle" aria-hidden="true"></i><span>CI 双独立目录确定性构建，原始 SHA-256 逐字节一致可核验。</span></li>
+            </ul>
+            <div class="artifact-box">
+              <span>独立可执行包与统一校验清单</span>
+              <code>veyrix-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip</code>
+              <code>SHA256SUMS.txt</code>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="healing-flow" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="eyebrow">自愈闭环</p>
+          <h2 class="section-title">从链路感知到受控恢复，每一步都可追溯。</h2>
+          <p class="section-desc">每个巡检周期严格分层，避免把偶发波动误判为断网，也不让真正的假死长期滞留。</p>
+        </div>
+
+        <div class="flow-grid">
+          <article class="flow-step reveal">
+            <i class="ph ph-broadcast flow-icon" aria-hidden="true"></i>
+            <h3>1. 物理网卡与 SSID 感知</h3>
+            <p>持续观察目标 Wi-Fi 关联与 IPv4 状态。漂移到其他校内热点时自动拉回主 SSID，切换到礼让名单中的手机热点时主动让权。</p>
+          </article>
+
+          <article class="flow-step reveal">
+            <i class="ph ph-magnifying-glass flow-icon" aria-hidden="true"></i>
+            <h3>2. 外网与门户独立判据</h3>
+            <p>并行验证双源 HTTPS 内容与本地校园门户。明确未登录立即触发写前落盘认证；双公网 IP 均不可达且门户佐证黑洞时累计假死窗口。</p>
+          </article>
+
+          <article class="flow-step reveal">
+            <i class="ph ph-clock-counter-clockwise flow-icon" aria-hidden="true"></i>
+            <h3>3. 受控恢复与 14 日回溯</h3>
+            <p>主动断线触发后立即清理旧连接与 DNS 缓存并重新拉起主网。所有步骤写入本机 SQLite 历史与滚动日志，随时通过只读管道核查。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="quickstart-shell reveal">
+          <div class="quickstart-copy">
+            <h2>三分钟完成部署，把断网焦虑交给后台。</h2>
+            <p>下载对应发行版并核对 SHA256SUMS.txt 即可开始。全程零遥测、零静默更新，所有配置与历史均保存在本机。</p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="https://github.com/yuwen773/veyrix/releases">
+                <i class="ph ph-download-simple" aria-hidden="true"></i>
+                下载发行版
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/yuwen773/veyrix/blob/main/README.md">
+                <i class="ph ph-book-open-text" aria-hidden="true"></i>
+                阅读完整文档
+              </a>
+            </div>
+          </div>
+
+          <div class="quickstart-panel">
+            <div class="tab-bar" role="tablist" aria-label="部署命令切换">
+              <button class="tab-btn" type="button" role="tab" data-tab="cli" aria-selected="true">CLI 安装服务</button>
+              <button class="tab-btn" type="button" role="tab" data-tab="verify" aria-selected="false">核验 SHA-256</button>
+            </div>
+            <div class="code-frame">
+              <div class="code-toolbar">
+                <span id="code-label">PowerShell (管理员终端)</span>
+                <button id="copy-btn" class="copy-btn" type="button">
+                  <i class="ph ph-copy" aria-hidden="true"></i>
+                  复制命令
+                </button>
+              </div>
+              <pre><code id="code-content"></code></pre>
+            </div>
+            <p id="copy-status" class="copy-status" aria-live="polite"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-dark.svg" />
+          <img src="assets/brand/logo.svg" alt="Veyrix" width="24" height="24" />
+        </picture>
+        <span>Veyrix · Quietly resilient. · MIT License</span>
+      </div>
+
+      <div class="footer-links">
+        <a href="https://github.com/yuwen773/veyrix">GitHub 仓库</a>
+        <a href="https://github.com/yuwen773/veyrix/releases">Releases</a>
+        <a href="https://github.com/yuwen773/veyrix/blob/main/docs/RELEASE_SPEC.md">发行规范</a>
+        <a href="https://github.com/yuwen773/veyrix/blob/main/docs/ROADMAP.md">演进路线</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
