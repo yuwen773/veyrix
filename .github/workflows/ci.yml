@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+      - 'LICENSE'
   workflow_dispatch:
   workflow_call:
 
