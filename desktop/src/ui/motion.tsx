@@ -24,9 +24,10 @@ export function inferNoticeTone(message: string): NoticeTone {
   return 'info'
 }
 
-export function StatusBanner({ message, onDismiss }: {
+export function StatusBanner({ message, onDismiss, action }: {
   message: string
   onDismiss?: () => void
+  action?: ReactNode
 }) {
   const [rendered, setRendered] = useState(message)
   useEffect(() => {
@@ -42,6 +43,7 @@ export function StatusBanner({ message, onDismiss }: {
       <div className={`notice notice-${tone}`} role="status" aria-live="polite">
         <Icon size={15} aria-hidden="true" className="notice-icon" />
         <span className="notice-text">{rendered}</span>
+        {open && action}
         {onDismiss && open && (
           <button type="button" className="notice-close" aria-label="关闭提示" onClick={onDismiss}>
             <X size={13} aria-hidden="true" />

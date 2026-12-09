@@ -6,7 +6,8 @@ import {
   Copy, Download, FileText, Info, Minus, RefreshCw, Settings2, Shield, ShieldCheck, Wifi, X,
 } from 'lucide-react'
 import mark from '../../assets/brand/png/mark/logo-iris-64.png'
-import { api } from './api'
+import { About, useDesktopUpdate } from './About'
+import { api, type ProjectLink } from './api'
 import { buildActivityEvents, type ActivityEvent } from './logs'
 import {
   episodeLabels, phases, resultText, selectProfile, statusState, takePassword, toggleDate,
@@ -62,6 +63,7 @@ function prefersReducedTransparency() {
 }
 
 function App() {
+  const update = useDesktopUpdate()
   const [status, setStatus] = useState<GuardStatus | null>(null)
   const [profiles, setProfiles] = useState<WifiProfile[]>([])
   const [profileError, setProfileError] = useState(false)
@@ -75,6 +77,10 @@ function App() {
   const [refreshing, setRefreshing] = useState(false)
   const [configure, setConfigure] = useState(false)
   const [maximized, setMaximized] = useState(false)
+
+  function openProjectLink(link: ProjectLink) {
+    void api.openProjectLink(link).catch(() => setNotice('无法打开默认浏览器'))
+  }
 
   const navigate = useCallback((next: Page) => {
     setConfigure(false)
@@ -229,6 +235,15 @@ function App() {
       </div>
       <main className="main-panel">
         <div className="page-shell">
+          {update.showNotice && update.release && (
+            <StatusBanner
+              message={`Veyrix ${update.release.version} ${update.release.prerelease ? '预览版已发布' : '已发布'}`}
+              onDismiss={update.dismiss}
+              action={<Button size="sm" onClick={() => {
+                if (update.release) openProjectLink({ release: update.release.tag })
+              }}>前往下载</Button>}
+            />
+          )}
           {!initialized ? (
             <div className="waiting-shell" role="status" aria-live="polite">
               <div className="waiting-head">
@@ -327,7 +342,12 @@ function App() {
                     </>
                   )}
                   {page === 'diagnose' && <Diagnosis />}
-                  {page === 'settings' && <Settings status={status} profiles={profiles} operate={operate} busy={busy} />}
+                  {page === 'settings' && (
+                    <>
+                      <Settings status={status} profiles={profiles} operate={operate} busy={busy} />
+                      <About update={update} openLink={openProjectLink} />
+                    </>
+                  )}
                 </div>
               </div>
             </>
