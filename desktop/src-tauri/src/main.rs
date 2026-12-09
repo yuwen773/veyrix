@@ -4,6 +4,7 @@ mod commands;
 mod elevation;
 mod preferences;
 mod tray;
+mod updates;
 
 use serde::Serialize;
 use tauri::{
@@ -240,7 +241,10 @@ fn run() -> tauri::Result<()> {
             commands::apply_guard_change,
             commands::export_diagnostic,
             preferences::tray_autostart,
-            preferences::set_tray_autostart
+            preferences::set_tray_autostart,
+            updates::desktop_version,
+            updates::check_desktop_update,
+            updates::open_project_link
         ])
         .setup(move |app| {
             if !cfg!(feature = "csp-spike") {
