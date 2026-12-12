@@ -217,6 +217,14 @@
 
   .sidebar-nav-track { position: relative }
   .sidebar-menu-list { position: relative; z-index: 1; display: grid; gap: 4px }
+  .sidebar .plugin-nav-group .lg-sidebar-menu-sub-button[data-active] {
+    background: var(--tint);
+    color: var(--accent-strong);
+    font-weight: 620;
+  }
+  .sidebar .plugin-nav-group .lg-sidebar-menu-button[data-plugin-branch] {
+    color: var(--accent-strong);
+  }
 
   .sidebar-active-pill {
     position: absolute;
@@ -1307,6 +1315,11 @@
 .sidebar .lg-sidebar-menu-button[data-active] > svg {
   color: var(--accent);
 }
+.sidebar .plugin-nav-group .lg-sidebar-menu-sub-button > svg {
+  width: 14px;
+  height: 14px;
+  color: currentColor;
+}
 .sidebar .sidebar-footer {
   gap: 3px;
   margin: 0 14px;
@@ -1327,6 +1340,7 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 5px;
   }
+  .sidebar .plugin-nav-group { grid-column: 1 / -1 }
   .sidebar .sidebar-active-pill { display: none }
   .sidebar .lg-sidebar-menu-button {
     justify-content: center;

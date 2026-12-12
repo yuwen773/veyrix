@@ -1,0 +1,5 @@
+{
+  "key_id": "local-fixture",
+  "payload": "{\"schema\":1,\"id\":\"fixture-worker\",\"version\":\"0.2.0\",\"compatibility\":{\"min_host\":\"0.4.0-rc.2\",\"max_host_exclusive\":\"0.5.0\",\"min_protocol\":1,\"max_protocol\":1,\"architecture\":\"x86_64\"},\"permissions\":[\"background_service\"],\"entrypoint\":\"fixture-worker.exe\",\"files\":[{\"name\":\"fixture-worker.exe\",\"bytes\":50,\"sha256\":\"4fc5fcd5b6241821f68dde3c93a54bfffcade7b6f8e81d51728ca36de357bc84\"}]}",
+  "signature": "d90fce92c3441a659e88324c8d65e52bf3ae2cfa23481fe665a60679f51cb582190bd8e4c4d627cf20e955feade01aee45f2cf259679f334fd2e5b52bf71613c"
+}

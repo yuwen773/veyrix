@@ -1,0 +1,5 @@
+{
+  "key_id": "market-lab",
+  "payload": "{\"schema\":1,\"id\":\"fixture-worker\",\"version\":\"0.2.0\",\"compatibility\":{\"min_host\":\"0.4.0-rc.2\",\"max_host_exclusive\":\"0.5.0\",\"min_protocol\":1,\"max_protocol\":1,\"architecture\":\"x86_64\"},\"permissions\":[\"background_service\"],\"entrypoint\":\"fixture-worker.exe\",\"files\":[{\"name\":\"fixture-worker.exe\",\"bytes\":12,\"sha256\":\"3f0a99256beeb89a6b9f2793885291a6454928fd74903159ab2e51452b13df6f\"}]}",
+  "signature": "69ecc1c9982c6053561c6c78d108a8aa254b81d13b2f26b6c20b7742eed3078c7ca0d00641ef655c6e190446220989bd008b8979e6b8de8cd1edb1e1462c89f5"
+}

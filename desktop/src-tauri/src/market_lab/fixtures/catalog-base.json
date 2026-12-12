@@ -1,0 +1,5 @@
+{
+  "key_id": "market-lab",
+  "payload": "{\"schema\":1,\"sequence\":2,\"issued_at\":1800000000,\"expires_at\":1800003600,\"plugins\":[{\"id\":\"fixture-worker\",\"name\":\"插件生命周期测试\",\"description\":\"用模拟记录验证安装、暂停、更新和卸载。\",\"minimum_version\":\"0.2.0\",\"blocked_versions\":[],\"releases\":[{\"version\":\"0.2.0\",\"availability\":\"available\",\"compatibility\":{\"min_host\":\"0.4.0-rc.2\",\"max_host_exclusive\":\"0.5.0\",\"min_protocol\":1,\"max_protocol\":1,\"architecture\":\"x86_64\"},\"permissions\":[\"background_service\"],\"package_url\":\"https://github.com/yuwen773/veyrix/releases/download/fixture-worker-v0.2.0/fixture-worker-0.2.0.vpx\",\"package_bytes\":12,\"package_sha256\":\"3f0a99256beeb89a6b9f2793885291a6454928fd74903159ab2e51452b13df6f\"}]}]}",
+  "signature": "06cc509ee507e09021133cc84bb1777ef5fae1ddfab5f90fec71ccfeaa6471dfddcf192522427a816eea0252eac8496e29fbcf8df08eb902b1c8c292b8717b18"
+}

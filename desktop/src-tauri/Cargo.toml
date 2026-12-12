@@ -8,6 +8,7 @@ default-run = "veyrix-desktop"
 
 [features]
 csp-spike = []
+market-lab = ["dep:rusqlite", "windows-sys/Win32_Security_Cryptography"]
 trusted-bootstrap = []
 
 [[bin]]
@@ -22,6 +23,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 getrandom = "0.3"
+rusqlite = { version = "0.39", features = ["bundled"], optional = true }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -50,3 +52,10 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
+] }

@@ -1,0 +1,68 @@
+.market-layout,
+.market-section {
+  display: grid;
+  gap: 12px;
+}
+
+.market-layout { gap: 18px }
+.market-section h2 { margin: 0; font-size: 16px }
+
+.market-layout .market-toolbar,
+.market-layout .market-plugin {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 16px;
+}
+
+.market-status,
+.market-scenario {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.market-status,
+.market-plugin-copy { flex: 1 1 180px }
+.market-status span,
+.market-scenario label,
+.market-plugin .market-meta,
+.market-plugin h3 small,
+.market-layout .market-empty { color: var(--muted) }
+
+.market-scenario .lg-combobox { width: min(240px, 100%); min-width: 0 }
+
+.market-plugin h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+.market-plugin h3 small {
+  margin-inline-start: 9px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.market-plugin p { margin: 2px 0; font-size: 13px }
+.market-plugin .market-meta { font-size: 12px }
+
+.market-actions,
+.market-confirm,
+.market-progress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.market-confirm {
+  flex-basis: 100%;
+  justify-content: space-between;
+  padding-top: 12px;
+  border-top: 1px solid var(--stroke);
+  font-size: 13px;
+}
+.market-confirm label { display: flex; align-items: center; gap: 6px }
+.market-confirm input,
+.market-progress progress { accent-color: var(--accent-strong) }
+.market-layout .market-empty { padding: 16px; font-size: 13px }
+.market-progress { font-size: 13px }
+.market-progress progress { flex: 1 1 120px }
