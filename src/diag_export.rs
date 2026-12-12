@@ -487,6 +487,7 @@ mod tests {
                 target: "BaiduRobots".into(),
                 passed: false,
                 status: ProbeStatus::HijackSuspected,
+                stage: crate::net::HttpStage::Http,
                 elapsed_ms: 55,
                 detail: "302 -> http://10.42.88.99/login?mac=AA:BB:CC:DD:EE:FF&user=2023123456"
                     .into(),

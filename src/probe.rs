@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::net::{HttpTransport, TransportError};
+use crate::net::{HttpStage, HttpTransport, TransportError};
 
 pub const INTERNET_TARGETS: [(&str, &str); 2] = [
     ("BaiduRobots", "https://www.baidu.com/robots.txt"),
@@ -77,6 +77,8 @@ pub struct ProbeResult {
     pub target: String,
     pub passed: bool,
     pub status: ProbeStatus,
+    #[serde(skip)]
+    pub stage: HttpStage,
     pub elapsed_ms: u64,
     pub detail: String,
 }
@@ -108,6 +110,7 @@ pub fn check_internet(http: &dyn HttpTransport) -> InternetCheck {
                     target: "Unknown".into(),
                     passed: false,
                     status: ProbeStatus::TransportError,
+                    stage: HttpStage::Unknown,
                     elapsed_ms: 0,
                     detail: "探测线程异常".into(),
                 })
@@ -191,7 +194,8 @@ fn link_reachable_without_dns(http: &dyn HttpTransport) -> Option<bool> {
 
 pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResult {
     let started = Instant::now();
-    match http.get(url, PROBE_TIMEOUT) {
+    let mut stage = HttpStage::Unknown;
+    match http.get_with_stage(url, PROBE_TIMEOUT, &mut stage) {
         Ok(resp) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if (300..400).contains(&resp.status) {
@@ -205,6 +209,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
                     } else {
                         ProbeStatus::HttpStatus(resp.status)
                     },
+                    stage,
                     elapsed_ms,
                     detail: if hijack {
                         format!("HTTP {} 重定向疑似门户劫持", resp.status)
@@ -218,6 +223,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
                     target: target.to_string(),
                     passed: false,
                     status: ProbeStatus::HttpStatus(resp.status),
+                    stage,
                     elapsed_ms,
                     detail: format!("HTTP {}", resp.status),
                 };
@@ -228,6 +234,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
                     target: target.to_string(),
                     passed: true,
                     status: ProbeStatus::Passed,
+                    stage,
                     elapsed_ms,
                     detail: "OK".into(),
                 }
@@ -236,6 +243,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
                     target: target.to_string(),
                     passed: false,
                     status: ProbeStatus::ContentMismatch,
+                    stage,
                     elapsed_ms,
                     detail: "正文缺少 User-agent:（可能被拦截页替换）".into(),
                 }
@@ -254,6 +262,7 @@ pub fn probe_one(http: &dyn HttpTransport, target: &str, url: &str) -> ProbeResu
                 target: target.to_string(),
                 passed: false,
                 status,
+                stage,
                 elapsed_ms,
                 detail: err.to_string(),
             }

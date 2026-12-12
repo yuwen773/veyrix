@@ -240,6 +240,7 @@ fn run() -> tauri::Result<()> {
             commands::reconnect,
             commands::apply_guard_change,
             commands::export_diagnostic,
+            commands::reveal_diagnostic,
             preferences::tray_autostart,
             preferences::set_tray_autostart,
             updates::desktop_version,

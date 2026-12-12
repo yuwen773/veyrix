@@ -278,7 +278,7 @@ fn tray_icon(paused: bool, dark: bool) -> tauri::Result<Image<'static>> {
 fn show_pause_toast(app: &AppHandle) -> windows::core::Result<ToastNotification> {
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>Veyrix</text><text>校园网认证已安全暂停。打开守护概览查看处理办法。</text></binding></visual></toast>"
+        "<toast><visual><binding template=\"ToastGeneric\"><text>Veyrix</text><text>校园网认证已安全暂停。打开 Veyrix 查看处理办法。</text></binding></visual></toast>"
     ))?;
     let notification = ToastNotification::CreateToastNotification(&xml)?;
     let handle = app.clone();

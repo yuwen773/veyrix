@@ -9,15 +9,19 @@ use serde_json::Value;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::net::{HttpTransport, TransportError};
+use crate::net::{HttpResponse, HttpStage, HttpTransport, TransportError};
 
 pub const PORTAL_HOST: &str = "login.csust.edu.cn";
 pub const PORTAL_ORIGIN: &str = "https://login.csust.edu.cn";
 const GATEWAY_PROBE_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
+// Same destinations as the no-DNS liveness probes. Cleartext HTTP lets the
+// captive gateway issue a redirect without depending on public DNS.
+const GATEWAY_IP_PROBE_URLS: [&str; 2] = ["http://1.1.1.1/", "http://223.5.5.5/"];
 const ACCOUNT_PREFIX: &str = ",0,";
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(2);
+const GATEWAY_IP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -64,11 +68,17 @@ pub struct GatewayContext {
 
 impl GatewayContext {
     pub fn can_submit(&self) -> bool {
-        let ac_ok = self.ac_ip.as_deref().is_some_and(is_usable_client_ipv4);
-        let mac_ok = self.user_mac.as_deref().is_some_and(|m| {
-            !m.is_empty() && !m.chars().any(|c| c.is_whitespace() || c.is_control())
-        });
-        ac_ok && mac_ok
+        self.ac_is_usable() && self.mac_is_usable()
+    }
+
+    fn ac_is_usable(&self) -> bool {
+        self.ac_ip.as_deref().is_some_and(is_usable_client_ipv4)
+    }
+
+    fn mac_is_usable(&self) -> bool {
+        self.user_mac.as_deref().is_some_and(|mac| {
+            !mac.is_empty() && !mac.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
     }
 }
 
@@ -105,6 +115,21 @@ impl LoginOutcome {
         )
     }
 
+    pub fn diagnostic_result(&self, write_gate_passed: bool) -> &'static str {
+        match self {
+            Self::Accepted if write_gate_passed => "已接受",
+            Self::Accepted => "已在线",
+            Self::RejectedCredentials(_) => "凭据被拒绝",
+            Self::RejectedBinding(_) => "绑定受限",
+            Self::NeedsInteraction(_) => "需要人工验证",
+            Self::UnsupportedProtocol(_) => "协议或配置不支持",
+            Self::PreconditionNotMet(_) => "前置条件未满足",
+            Self::TransientError(_) => "暂时异常",
+            Self::SubmissionUnknown(_) => "提交结果未知",
+            Self::PreSubmitAborted(_) => "发包前中止",
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::Accepted => "认证成功".into(),
@@ -130,6 +155,37 @@ pub struct PortalInspection {
     pub transport_unreachable: bool,
     pub elapsed_ms: u64,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub request_stage: HttpStage,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerifiedPortalAddress {
+    Dns(Ipv4Addr),
+    History(Ipv4Addr),
+}
+
+impl PortalInspection {
+    pub(crate) fn verified_address(&self) -> Option<VerifiedPortalAddress> {
+        if self.http_status != Some(200) || !self.shape_valid || self.state == PortalState::Unknown
+        {
+            return None;
+        }
+        match self.request_stage {
+            HttpStage::PortalDnsHttp(ip) => Some(VerifiedPortalAddress::Dns(ip)),
+            HttpStage::PortalHistoryHttp(ip) => Some(VerifiedPortalAddress::History(ip)),
+            _ => None,
+        }
+    }
+
+    pub fn diagnostic_result(&self) -> &'static str {
+        match self.http_status {
+            Some(200) if self.shape_valid => self.state.label(),
+            Some(200) => "响应无效",
+            Some(_) => "HTTP 状态异常",
+            None => "请求失败",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +227,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
             transport_unreachable: false,
             elapsed_ms: 0,
             error: Some("不支持的门户地址".into()),
+            request_stage: HttpStage::Setup,
         };
     }
     let url = format!(
@@ -178,7 +235,8 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
         origin.trim_end_matches('/'),
         rand_6_digits()
     );
-    match http.get(&url, STATUS_TIMEOUT) {
+    let mut request_stage = HttpStage::Unknown;
+    match http.get_with_stage(&url, STATUS_TIMEOUT, &mut request_stage) {
         Ok(resp) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if resp.status != 200 {
@@ -190,6 +248,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                     transport_unreachable: false,
                     elapsed_ms,
                     error: Some(format!("chkstatus 返回 HTTP {}", resp.status)),
+                    request_stage,
                 };
             }
             let text = resp.decode_text();
@@ -204,6 +263,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                             transport_unreachable: false,
                             elapsed_ms,
                             error: Some("chkstatus 响应缺少 result 字段".into()),
+                            request_stage,
                         };
                     };
                     let state = match value_as_compact_str(result_val).as_str() {
@@ -224,6 +284,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                         transport_unreachable: false,
                         elapsed_ms,
                         error: None,
+                        request_stage,
                     }
                 }
                 Ok(_) => PortalInspection {
@@ -234,6 +295,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                     transport_unreachable: false,
                     elapsed_ms,
                     error: Some("chkstatus 响应不是 JSON 对象".into()),
+                    request_stage,
                 },
                 Err(e) => PortalInspection {
                     state: PortalState::Unknown,
@@ -243,6 +305,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                     transport_unreachable: false,
                     elapsed_ms,
                     error: Some(e),
+                    request_stage,
                 },
             }
         }
@@ -256,6 +319,7 @@ pub fn inspect_status(http: &dyn HttpTransport, origin: &str) -> PortalInspectio
                 transport_unreachable,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 error: Some(e.to_string()),
+                request_stage,
             }
         }
     }
@@ -292,7 +356,11 @@ pub fn diagnose_portal(http: &dyn HttpTransport, origin: &str) -> PortalDiagnosi
         };
     }
 
-    let (gateway, redirect_seen) = match read_gateway_context(http) {
+    let (gateway, redirect_seen) = match read_gateway_context(
+        http,
+        inspection.state == PortalState::NeedsLogin,
+        &mut AuthTrace::default(),
+    ) {
         Ok(res) => res,
         Err(outcome) => {
             return PortalDiagnosis {
@@ -308,7 +376,8 @@ pub fn diagnose_portal(http: &dyn HttpTransport, origin: &str) -> PortalDiagnosi
         }
     };
 
-    let (client_ip, addr_source) = resolve_client_ip(http, origin, &gateway, &inspection);
+    let (client_ip, addr_source) =
+        resolve_client_ip(http, origin, &gateway, &inspection, &mut HttpStage::Unknown);
     let Some(client_ip) = client_ip else {
         return PortalDiagnosis {
             portal_state: inspection.state,
@@ -322,7 +391,7 @@ pub fn diagnose_portal(http: &dyn HttpTransport, origin: &str) -> PortalDiagnosi
         };
     };
 
-    let config_check = verify_load_config(http, origin, &client_ip);
+    let config_check = verify_load_config(http, origin, &client_ip, &mut HttpStage::Unknown);
     let config_ok = config_check.is_ok();
     let summary = match config_check {
         Err(outcome) => outcome.summary(),
@@ -347,6 +416,77 @@ pub fn diagnose_portal(http: &dyn HttpTransport, origin: &str) -> PortalDiagnosi
     }
 }
 
+#[derive(Debug, Default)]
+pub enum AuthStage {
+    #[default]
+    Status,
+    Gateway,
+    ClientAddress,
+    Config,
+    GatewayParameters,
+    Submission,
+}
+
+impl AuthStage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Status => "状态查询",
+            Self::Gateway => "网关探测",
+            Self::ClientAddress => "客户端地址",
+            Self::Config => "门户配置校验",
+            Self::GatewayParameters => "网关参数校验",
+            Self::Submission => "凭据提交",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GatewayDiagnostic {
+    status: Option<u16>,
+    redirect: Option<bool>,
+    ac: Option<&'static str>,
+    mac: Option<&'static str>,
+}
+
+impl std::fmt::Display for GatewayDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let http = self
+            .status
+            .map_or_else(|| "无".into(), |status| status.to_string());
+        let redirect = match (self.status, self.redirect) {
+            (_, Some(true)) => "受信门户",
+            (_, Some(false)) => "未通过校验",
+            (Some(_), None) => "无",
+            (None, None) => "未观测",
+        };
+        write!(
+            f,
+            "网关HTTP={http} 重定向={redirect} AC={} MAC={}",
+            self.ac.unwrap_or("未检查"),
+            self.mac.unwrap_or("未检查")
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct AuthTrace {
+    pub stage: AuthStage,
+    pub request_stage: HttpStage,
+    pub gateway_ip_probe_attempted: bool,
+    pub(crate) status_stage: HttpStage,
+    pub(crate) gateway: GatewayDiagnostic,
+    pub(crate) gateway_elapsed_ms: Option<u128>,
+    pub(crate) config_verified: Option<bool>,
+    pub(crate) submission_http_status: Option<u16>,
+}
+
+impl AuthTrace {
+    fn enter(&mut self, stage: AuthStage) {
+        self.stage = stage;
+        self.request_stage = HttpStage::Unknown;
+    }
+}
+
 /// 执行一次完整的 Dr.COM 预检与凭据提交。
 ///
 /// **生产代码唯一入口**：强制传入 `before_submit` 写前闸门回调，在全部只读预检通过、
@@ -356,17 +496,21 @@ pub fn login_with_pre_submit<F>(
     http: &dyn HttpTransport,
     origin: &str,
     creds: &Credentials,
+    trace: &mut AuthTrace,
     mut before_submit: F,
 ) -> LoginOutcome
 where
     F: FnMut() -> Result<(), String>,
 {
+    *trace = AuthTrace::default();
     if !is_supported_portal_origin(origin) {
         return LoginOutcome::UnsupportedProtocol("门户地址不在允许范围".into());
     }
 
     // 1. 检查门户状态
     let inspection = inspect_status(http, origin);
+    trace.request_stage = inspection.request_stage;
+    trace.status_stage = inspection.request_stage;
     match inspection.state {
         PortalState::LoggedIn => return LoginOutcome::Accepted,
         PortalState::NeedsLogin => {}
@@ -392,38 +536,60 @@ where
     }
 
     // 2. 抓取明文网关 302 上下文
-    let (gateway, _) = match read_gateway_context(http) {
+    trace.enter(AuthStage::Gateway);
+    let gateway_started = Instant::now();
+    let gateway_result = read_gateway_context(http, true, trace);
+    trace.gateway_elapsed_ms = Some(gateway_started.elapsed().as_millis());
+    let (gateway, _) = match gateway_result {
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
 
     // 3. 解析客户端 IPv4
-    let (client_ip, _) = resolve_client_ip(http, origin, &gateway, &inspection);
+    trace.enter(AuthStage::ClientAddress);
+    let (client_ip, _) = resolve_client_ip(
+        http,
+        origin,
+        &gateway,
+        &inspection,
+        &mut trace.request_stage,
+    );
     let Some(client_ip) = client_ip else {
         return LoginOutcome::PreconditionNotMet("未能获取客户端 IPv4".into());
     };
 
     // 4. 核对 802 端口 loadConfig 三项安全标志
-    if let Err(outcome) = verify_load_config(http, origin, &client_ip) {
+    trace.enter(AuthStage::Config);
+    let config = verify_load_config(http, origin, &client_ip, &mut trace.request_stage);
+    trace.config_verified = Some(config.is_ok());
+    if let Err(outcome) = config {
         return outcome;
     }
 
     // 5. 缺少网关 AC/MAC 时拒绝发包，避免触发 VLAN 绑定错误
+    trace.enter(AuthStage::GatewayParameters);
     if !gateway.can_submit() {
         return LoginOutcome::PreconditionNotMet("网关未返回登录所需的 AC/MAC 参数".into());
     }
 
     // Transport calls the gate after DNS/TCP/TLS and immediately before writing.
+    trace.enter(AuthStage::Submission);
     let mut query = build_login_query(creds, &client_ip, &gateway);
     let mut login_url = format!("https://{PORTAL_HOST}:802/eportal/portal/login?{query}");
     query.zeroize();
-    let response = http.submit(&login_url, LOGIN_TIMEOUT, &mut before_submit);
+    let response = http.submit(
+        &login_url,
+        LOGIN_TIMEOUT,
+        &mut trace.request_stage,
+        &mut before_submit,
+    );
     login_url.zeroize();
 
     match response {
         Err(TransportError::SubmitAborted(reason)) => LoginOutcome::PreSubmitAborted(reason),
         Err(TransportError::BeforeSubmit(reason)) => LoginOutcome::TransientError(reason),
         Ok(resp) => {
+            trace.submission_http_status = Some(resp.status);
             if resp.status != 200 {
                 if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
                     return LoginOutcome::SubmissionUnknown(format!(
@@ -449,15 +615,54 @@ where
     }
 }
 
-fn read_gateway_context(http: &dyn HttpTransport) -> Result<(GatewayContext, bool), LoginOutcome> {
-    let resp = http
-        .get(GATEWAY_PROBE_URL, GATEWAY_TIMEOUT)
-        .map_err(|e| match e {
-            TransportError::Tls(m) => LoginOutcome::UnsupportedProtocol(m),
-            other => LoginOutcome::TransientError(format!("网关探测失败：{other}")),
-        })?;
+fn read_gateway_context(
+    http: &dyn HttpTransport,
+    needs_login: bool,
+    trace: &mut AuthTrace,
+) -> Result<(GatewayContext, bool), LoginOutcome> {
+    match http.get_with_stage(GATEWAY_PROBE_URL, GATEWAY_TIMEOUT, &mut trace.request_stage) {
+        Ok(resp) => observe_gateway_response(&resp, &mut trace.gateway),
+        Err(TransportError::Dns(_)) if needs_login => {
+            trace.gateway_ip_probe_attempted = true;
+            for url in GATEWAY_IP_PROBE_URLS {
+                if let Ok(resp) = http.get(url, GATEWAY_IP_PROBE_TIMEOUT)
+                    && let Ok((gateway, true)) = observe_gateway_response(&resp, &mut trace.gateway)
+                    && gateway.can_submit()
+                {
+                    trace.request_stage = HttpStage::Http;
+                    return Ok((gateway, true));
+                }
+            }
+            Err(LoginOutcome::TransientError(
+                "网关探测域名解析失败，无域名探针未取得可用的校园网关参数".into(),
+            ))
+        }
+        Err(TransportError::Tls(message)) => Err(LoginOutcome::UnsupportedProtocol(message)),
+        Err(err) => Err(LoginOutcome::TransientError(format!("网关探测失败：{err}"))),
+    }
+}
 
+fn observe_gateway_response(
+    resp: &HttpResponse,
+    retained: &mut GatewayDiagnostic,
+) -> Result<(GatewayContext, bool), LoginOutcome> {
+    let mut evidence = GatewayDiagnostic {
+        status: Some(resp.status),
+        ..GatewayDiagnostic::default()
+    };
+    let result = parse_gateway_context(resp, &mut evidence);
+    if retained.redirect != Some(true) || evidence.redirect == Some(true) {
+        *retained = evidence;
+    }
+    result
+}
+
+fn parse_gateway_context(
+    resp: &HttpResponse,
+    evidence: &mut GatewayDiagnostic,
+) -> Result<(GatewayContext, bool), LoginOutcome> {
     let location = resp.header("location");
+    evidence.redirect = location.map(|_| false);
     if resp.status == 200 && location.is_none() {
         return Ok((GatewayContext::default(), false));
     }
@@ -487,6 +692,7 @@ fn read_gateway_context(http: &dyn HttpTransport) -> Result<(GatewayContext, boo
             "网关重定向目标不在受信任门户来源内".into(),
         ));
     }
+    evidence.redirect = Some(true);
 
     let mut params = HashMap::new();
     for (k, v) in parsed.query_pairs() {
@@ -502,15 +708,30 @@ fn read_gateway_context(http: &dyn HttpTransport) -> Result<(GatewayContext, boo
         }
     }
 
-    Ok((
-        GatewayContext {
-            client_ipv4: params.remove("wlanuserip"),
-            ac_ip: params.remove("wlanacip"),
-            ac_name: params.remove("wlanacname"),
-            user_mac: params.remove("wlanusermac"),
-        },
-        true,
-    ))
+    let gateway = GatewayContext {
+        client_ipv4: params.remove("wlanuserip"),
+        ac_ip: params.remove("wlanacip"),
+        ac_name: params.remove("wlanacname"),
+        user_mac: params.remove("wlanusermac"),
+    };
+    let field_status = |field: Option<&str>, usable| {
+        if usable {
+            "有效"
+        } else if field.is_none_or(str::is_empty) {
+            "缺失"
+        } else {
+            "无效"
+        }
+    };
+    evidence.ac = Some(field_status(
+        gateway.ac_ip.as_deref(),
+        gateway.ac_is_usable(),
+    ));
+    evidence.mac = Some(field_status(
+        gateway.user_mac.as_deref(),
+        gateway.mac_is_usable(),
+    ));
+    Ok((gateway, true))
 }
 
 fn resolve_client_ip(
@@ -518,6 +739,7 @@ fn resolve_client_ip(
     origin: &str,
     gateway: &GatewayContext,
     inspection: &PortalInspection,
+    request_stage: &mut HttpStage,
 ) -> (Option<String>, &'static str) {
     if let Some(ip) = &gateway.client_ipv4
         && is_usable_client_ipv4(ip)
@@ -530,9 +752,10 @@ fn resolve_client_ip(
         return (Some(ip.clone()), "StatusResponse");
     }
     // 兜底：尝试从门户首页提取 v4ip
-    if let Ok(resp) = http.get(
+    if let Ok(resp) = http.get_with_stage(
         &format!("{}/", origin.trim_end_matches('/')),
         STATUS_TIMEOUT,
+        request_stage,
     ) && resp.status == 200
         && let Some(ip) = extract_home_v4ip(&resp.decode_text())
     {
@@ -545,6 +768,7 @@ fn verify_load_config(
     http: &dyn HttpTransport,
     _origin: &str,
     client_ip: &str,
+    request_stage: &mut HttpStage,
 ) -> Result<(), LoginOutcome> {
     let encoded_ip = BASE64.encode(client_ip.as_bytes());
     let query = encode_query(&[
@@ -562,10 +786,12 @@ fn verify_load_config(
         ("gw_id", "000000000000"),
     ]);
     let url = format!("https://{PORTAL_HOST}:802/eportal/portal/page/loadConfig?{query}");
-    let resp = http.get(&url, CONFIG_TIMEOUT).map_err(|e| match e {
-        TransportError::Tls(m) => LoginOutcome::UnsupportedProtocol(m),
-        other => LoginOutcome::TransientError(format!("loadConfig 失败：{other}")),
-    })?;
+    let resp = http
+        .get_with_stage(&url, CONFIG_TIMEOUT, request_stage)
+        .map_err(|e| match e {
+            TransportError::Tls(m) => LoginOutcome::UnsupportedProtocol(m),
+            other => LoginOutcome::TransientError(format!("loadConfig 失败：{other}")),
+        })?;
     if resp.status != 200 {
         if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
             return Err(LoginOutcome::TransientError(format!(
@@ -785,13 +1011,12 @@ fn rand_4_digits() -> u32 {
 
 #[cfg(test)]
 fn login(http: &dyn HttpTransport, origin: &str, creds: &Credentials) -> LoginOutcome {
-    login_with_pre_submit(http, origin, creds, || Ok(()))
+    login_with_pre_submit(http, origin, creds, &mut AuthTrace::default(), || Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::HttpResponse;
 
     type HttpHandler = Box<dyn Fn(&str) -> Result<HttpResponse, TransportError> + Send + Sync>;
     struct ScriptedHttp(HttpHandler);
@@ -810,6 +1035,40 @@ mod tests {
             )],
             body: body.as_bytes().to_vec(),
         })
+    }
+
+    #[test]
+    fn only_a_recognized_portal_response_can_validate_the_tls_peer() {
+        let ip = Ipv4Addr::new(192, 168, 7, 221);
+        let cases = [
+            (
+                r#"dr1001({"result":0})"#,
+                HttpStage::PortalDnsHttp(ip),
+                Some(VerifiedPortalAddress::Dns(ip)),
+            ),
+            (
+                r#"dr1001({"result":1})"#,
+                HttpStage::PortalHistoryHttp(ip),
+                Some(VerifiedPortalAddress::History(ip)),
+            ),
+            (
+                r#"dr1001({"result":2})"#,
+                HttpStage::PortalDnsHttp(ip),
+                None,
+            ),
+            (
+                r#"dr1001({"unrelated":1})"#,
+                HttpStage::PortalDnsHttp(ip),
+                None,
+            ),
+            (r#"dr1001({"result":1})"#, HttpStage::Tls, None),
+        ];
+        for (body, stage, expected) in cases {
+            let http = ScriptedHttp(Box::new(move |_| ok_json(body)));
+            let mut inspection = inspect_status(&http, PORTAL_ORIGIN);
+            inspection.request_stage = stage;
+            assert_eq!(inspection.verified_address(), expected);
+        }
     }
 
     #[test]
@@ -871,6 +1130,49 @@ mod tests {
             login(&http, PORTAL_ORIGIN, &creds),
             LoginOutcome::PreconditionNotMet(_)
         ));
+    }
+
+    #[test]
+    fn no_dns_gateway_probe_requires_a_trusted_redirect_with_complete_context() {
+        let http = ScriptedHttp(Box::new(|url| {
+            if url.contains("/drcom/chkstatus") {
+                ok_json(r#"dr1001({"result":0,"v4ip":"10.10.20.30"})"#)
+            } else if url == GATEWAY_PROBE_URL {
+                Err(TransportError::Dns("公网 DNS 不可用".into()))
+            } else {
+                let location = match url {
+                    "http://1.1.1.1/" => {
+                        "https://example.test/?wlanacip=10.0.0.1&wlanusermac=aabbccddeeff"
+                    }
+                    "http://223.5.5.5/" => "https://login.csust.edu.cn/?wlanacip=10.0.0.1",
+                    _ => panic!("网关上下文未通过校验，不应发起后续请求"),
+                };
+                Ok(HttpResponse {
+                    status: 302,
+                    headers: vec![("Location".into(), location.into())],
+                    body: vec![],
+                })
+            }
+        }));
+        let creds = Credentials {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let mut trace = AuthTrace::default();
+        let outcome = login_with_pre_submit(&http, PORTAL_ORIGIN, &creds, &mut trace, || {
+            panic!("网关上下文未通过校验，不应进入写前闸门");
+        });
+        assert!(matches!(outcome, LoginOutcome::TransientError(_)));
+        assert!(matches!(trace.stage, AuthStage::Gateway));
+        assert!(matches!(trace.request_stage, HttpStage::Dns));
+        assert!(trace.gateway_ip_probe_attempted);
+        assert_eq!(
+            trace.gateway.to_string(),
+            "网关HTTP=302 重定向=受信门户 AC=有效 MAC=缺失"
+        );
+        assert!(trace.gateway_elapsed_ms.is_some());
+        assert_eq!(trace.config_verified, None);
+        assert_eq!(trace.submission_http_status, None);
     }
 
     #[test]
@@ -947,10 +1249,14 @@ mod tests {
             username: "20230001".into(),
             password: "secret".into(),
         };
-        let outcome = login_with_pre_submit(&http, PORTAL_ORIGIN, &creds, || {
+        let mut trace = AuthTrace::default();
+        let outcome = login_with_pre_submit(&http, PORTAL_ORIGIN, &creds, &mut trace, || {
             Err("磁盘只读，无法落盘待决状态".into())
         });
         assert!(matches!(outcome, LoginOutcome::PreSubmitAborted(_)));
+        assert!(matches!(trace.stage, AuthStage::Submission));
+        assert!(matches!(trace.request_stage, HttpStage::BeforeWrite));
+        assert_eq!(outcome.diagnostic_result(false), "发包前中止");
         assert_eq!(
             login_calls.load(std::sync::atomic::Ordering::SeqCst),
             0,

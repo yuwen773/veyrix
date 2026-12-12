@@ -19,10 +19,10 @@ use crate::interlock::{self, GuardianLease, InstallLease};
 use crate::json_out::{EXPERIMENTAL_SCHEMA_VERSION, EffectiveConfigSummary};
 use crate::net::{DirectHttpClient, HttpTransport};
 use crate::policy::{Observation, RecoveryAction, RecoveryPolicy};
-use crate::portal::{self, LoginOutcome, PortalState};
+use crate::portal::{self, AuthTrace, LoginOutcome, PortalState, VerifiedPortalAddress};
 use crate::power::PowerGuard;
-use crate::probe::{self, ConnectivityKind};
-use crate::store::{LOG_PRUNE_INTERVAL, StatusSnapshot, Store};
+use crate::probe::{self, ConnectivityKind, InternetCheck};
+use crate::store::{LOG_PRUNE_INTERVAL, PortalNetwork, StatusSnapshot, Store};
 use crate::wifi::{NativeWifi, WifiActionResult, WifiBackend, WifiLink, WifiState};
 
 pub const SERVICE_NAME: &str = "Veyrix";
@@ -31,6 +31,8 @@ const TICK_INTERVAL: Duration = Duration::from_secs(2);
 const MANUAL_DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 /// 运行期周期性复查旧服务冲突的间隔（所有主动网络动作前还会额外即时复核）。
 const LEGACY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const PORTAL_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
+const PORTAL_ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 define_windows_service!(ffi_service_main, windows_service_entry);
 
@@ -238,6 +240,11 @@ pub struct MonitorEngine {
     test_http: Option<Box<dyn HttpTransport>>,
     legacy_checker: LegacyChecker,
     last_state_line: String,
+    last_portal_diagnostic: Option<(String, Instant)>,
+    last_auth_diagnostic: Option<(String, Instant)>,
+    internet_incident: Option<String>,
+    next_portal_address_check: Option<Instant>,
+    pending_online_confirmation: Option<Instant>,
     last_recovery_seconds: Option<f64>,
     last_recovery_at: Option<DateTime<Utc>>,
     last_snapshot: Option<StatusSnapshot>,
@@ -288,6 +295,11 @@ impl MonitorEngine {
             test_http: None,
             legacy_checker,
             last_state_line: String::new(),
+            last_portal_diagnostic: None,
+            last_auth_diagnostic: None,
+            internet_incident: None,
+            next_portal_address_check: None,
+            pending_online_confirmation: None,
             last_recovery_seconds: None,
             last_recovery_at: None,
             last_snapshot: None,
@@ -479,29 +491,96 @@ impl MonitorEngine {
 
         let mut portal_state = PortalState::Unknown;
         let mut portal_transport_unreachable = false;
+        let mut portal_inspection = None;
 
+        if !cfg.enabled {
+            self.internet_incident = None;
+        }
         if link.state == WifiState::Ready {
-            self.ensure_http_client(&link);
-            if let Some(http) = self.active_http() {
-                let net_check = probe::check_internet(http);
+            self.ensure_http_client(&cfg, &link);
+            let check_portal_address = cfg.enabled
+                && self.http.is_some()
+                && self
+                    .next_portal_address_check
+                    .is_none_or(|next| now >= next);
+            if let Some(net_check) = self.active_http().map(probe::check_internet) {
                 direct_online = net_check.online;
                 connectivity = net_check.connectivity;
                 ip_liveness_reachable = net_check.ip_liveness_reachable;
+                if cfg.enabled {
+                    self.log_internet_probe_event(&net_check);
+                }
+            }
+            if let Some(http) = self.active_http() {
                 if direct_online {
                     portal_state = PortalState::LoggedIn;
+                    if check_portal_address {
+                        portal_inspection = Some(portal::inspect_status(http, &cfg.portal_origin));
+                    }
                 } else {
                     // 校园门户仅使用本机 Wi-Fi 校园 DNS；即使外网 DNS 在未认证或黑洞时失败，
                     // 仍须只读检查门户状态，才能识别“需登录”或获取黑洞佐证。
                     let insp = portal::inspect_status(http, &cfg.portal_origin);
                     portal_state = insp.state;
                     portal_transport_unreachable = insp.transport_unreachable;
+                    portal_inspection = Some(insp);
+                }
+            }
+            if let Some(inspection) = &portal_inspection {
+                self.next_portal_address_check = Some(now + PORTAL_ADDRESS_CHECK_INTERVAL);
+                if cfg.enabled {
+                    self.remember_portal_address(inspection);
                 }
             }
         } else {
             self.http = None;
         }
 
+        if !cfg.enabled || link.state != WifiState::Ready {
+            self.pending_online_confirmation = None;
+        }
         self.log_connectivity_transition(connectivity);
+
+        let incident = self.internet_incident.as_deref().unwrap_or("无");
+        if cfg.enabled && link.state == WifiState::Ready && !direct_online {
+            let ip_probe = match ip_liveness_reachable {
+                Some(true) => "可达",
+                Some(false) => "不可达",
+                None => "未知",
+            };
+            let (message, elapsed_ms) = if let Some(insp) = &portal_inspection {
+                let status = insp
+                    .http_status
+                    .map_or("无".into(), |code| code.to_string());
+                (
+                    format!(
+                        "门户状态诊断：外网={connectivity:?} 无域名探针={ip_probe} 阶段=状态查询 网络阶段={} 门户地址来源={} 结果={} HTTP={status} 事件={incident}",
+                        insp.request_stage,
+                        insp.request_stage.portal_address_source(),
+                        insp.diagnostic_result(),
+                    ),
+                    insp.elapsed_ms,
+                )
+            } else {
+                (
+                    format!(
+                        "门户状态诊断：外网={connectivity:?} 无域名探针={ip_probe} 阶段=客户端准备 结果=不可用 事件={incident}",
+                    ),
+                    0,
+                )
+            };
+            log_portal_diagnostic(
+                &self.store,
+                &mut self.last_portal_diagnostic,
+                now,
+                message,
+                format_args!("总耗时={elapsed_ms}ms"),
+                false,
+            );
+        } else {
+            self.last_portal_diagnostic = None;
+            self.last_auth_diagnostic = None;
+        }
 
         let obs = Observation {
             wifi: link.state.clone(),
@@ -514,6 +593,17 @@ impl MonitorEngine {
         let blackhole_admitted = crate::policy::is_active_disconnect_admitted(&obs);
         if cfg.enabled && link.state == WifiState::Ready {
             if direct_online {
+                if let Some(accepted_at) = self.pending_online_confirmation.take() {
+                    let elapsed_ms = Instant::now()
+                        .saturating_duration_since(accepted_at)
+                        .as_millis();
+                    self.store.append_log(
+                        "INFO",
+                        &format!(
+                            "认证后外网复核：直连 HTTPS 内容探测通过，距门户接受 {elapsed_ms}ms。"
+                        ),
+                    );
+                }
                 self.emit_history(Event::Online, Instant::now());
             } else if portal_state == PortalState::NeedsLogin
                 || (self.active_http().is_some()
@@ -617,9 +707,18 @@ impl MonitorEngine {
                 }
                 if let Some(creds) = &creds {
                     let store = self.store.clone();
+                    let mut trace = AuthTrace::default();
+                    let started = Instant::now();
                     if let Some((outcome, submitted)) =
-                        self.run_authenticated_login(&store, &cfg.portal_origin, creds)
+                        self.run_authenticated_login(&store, &cfg.portal_origin, creds, &mut trace)
                     {
+                        let completed_at = Instant::now();
+                        let elapsed_ms =
+                            completed_at.saturating_duration_since(started).as_millis();
+                        if submitted {
+                            self.pending_online_confirmation =
+                                matches!(outcome, LoginOutcome::Accepted).then_some(completed_at);
+                        }
                         let result = match &outcome {
                             LoginOutcome::Accepted if submitted => StepResult::Accepted,
                             LoginOutcome::Accepted => StepResult::AlreadyOnline,
@@ -654,6 +753,40 @@ impl MonitorEngine {
                         };
                         self.store
                             .append_log(level, &format!("门户认证结果：{detail}"));
+                        let gateway_elapsed = trace
+                            .gateway_elapsed_ms
+                            .map_or_else(|| "未探测".into(), |ms| format!("{ms}ms"));
+                        let submit_status = trace
+                            .submission_http_status
+                            .map_or_else(|| "无".into(), |http| http.to_string());
+                        let config = match trace.config_verified {
+                            Some(true) => "通过",
+                            Some(false) => "未通过",
+                            None => "未检查",
+                        };
+                        let incident = self.internet_incident.as_deref().unwrap_or("无");
+                        log_portal_diagnostic(
+                            &self.store,
+                            &mut self.last_auth_diagnostic,
+                            now,
+                            format!(
+                                "门户认证诊断：阶段={} 网络阶段={} 状态查询地址来源={} 当前请求地址来源={} 无域名网关探测={} {} 802配置={config} 写前闸门={} 提交HTTP={submit_status} 结果={} 事件={incident}",
+                                trace.stage.label(),
+                                trace.request_stage,
+                                trace.status_stage.portal_address_source(),
+                                trace.request_stage.portal_address_source(),
+                                if trace.gateway_ip_probe_attempted {
+                                    "已尝试"
+                                } else {
+                                    "未尝试"
+                                },
+                                trace.gateway,
+                                if submitted { "通过" } else { "未通过" },
+                                outcome.diagnostic_result(submitted),
+                            ),
+                            format_args!("总耗时={elapsed_ms}ms 网关耗时={gateway_elapsed}"),
+                            submitted,
+                        );
                     }
                 }
             }
@@ -761,7 +894,6 @@ impl MonitorEngine {
                 link.state.label()
             ),
         );
-
         let effective_config = EffectiveConfigSummary::from_config(&cfg, creds.is_some());
         self.publish(
             StatusSnapshot {
@@ -800,7 +932,7 @@ impl MonitorEngine {
         }
 
         if link.state == WifiState::Ready {
-            self.ensure_http_client(link);
+            self.ensure_http_client(cfg, link);
             let Some(http) = self.active_http() else {
                 return (
                     false,
@@ -935,6 +1067,7 @@ impl MonitorEngine {
         store: &Store,
         portal_origin: &str,
         creds: &portal::Credentials,
+        trace: &mut AuthTrace,
     ) -> Option<(LoginOutcome, bool)> {
         let http: &dyn HttpTransport = {
             #[cfg(test)]
@@ -956,7 +1089,7 @@ impl MonitorEngine {
         let policy = &mut self.policy;
         let legacy_checker = &self.legacy_checker;
         let mut submitted = false;
-        let outcome = portal::login_with_pre_submit(http, portal_origin, creds, || {
+        let outcome = portal::login_with_pre_submit(http, portal_origin, creds, trace, || {
             // 写前持久化（Write-Ahead）：凭据发出前必须先可靠落盘 submission_pending = true。
             let pre_state = policy.prepare_pending_submission();
             if let Err(err) = store.save_guard_state(&pre_state) {
@@ -1020,6 +1153,35 @@ impl MonitorEngine {
                 self.policy.pause_with_reason(msg);
                 false
             }
+        }
+    }
+
+    fn log_internet_probe_event(&mut self, check: &InternetCheck) {
+        let (incident, level, label) = if check.online {
+            let Some(incident) = self.internet_incident.take() else {
+                return;
+            };
+            (incident, "INFO", "外网恢复复测")
+        } else {
+            if self.internet_incident.is_some() {
+                return;
+            }
+            let incident = format!(
+                "{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            self.internet_incident = Some(incident.clone());
+            (incident, "WARN", "外网探针失败")
+        };
+        for probe in &check.probes {
+            self.store.append_log(
+                level,
+                &format!(
+                    "{label}：事件={incident} 目标={} 网络阶段={} 结果={:?} 详情={:?} 耗时={}ms",
+                    probe.target, probe.stage, probe.status, probe.detail, probe.elapsed_ms
+                ),
+            );
         }
     }
 
@@ -1118,15 +1280,47 @@ impl MonitorEngine {
         );
     }
 
-    fn ensure_http_client(&mut self, link: &WifiLink) {
+    fn ensure_http_client(&mut self, cfg: &crate::store::Config, link: &WifiLink) {
         #[cfg(test)]
         if self.test_http.is_some() {
             return;
         }
-        if self.http.as_ref().is_some_and(|c| c.matches_link(link)) {
+        let network = PortalNetwork::new(cfg, &link.dns_servers);
+        if self.http.as_ref().is_some_and(|client| {
+            client.matches_link(link)
+                && client
+                    .portal_history
+                    .as_ref()
+                    .is_some_and(|history| history.network.matches(&network))
+        }) {
             return;
         }
-        self.http = DirectHttpClient::from_link(link).ok();
+        self.http = DirectHttpClient::from_link(link).ok().map(|mut client| {
+            client.portal_history = Some(self.store.load_portal_addresses(network));
+            client
+        });
+        self.next_portal_address_check = None;
+    }
+
+    fn remember_portal_address(&mut self, inspection: &portal::PortalInspection) {
+        let Some(verified) = inspection.verified_address() else {
+            return;
+        };
+        let Some(history) = self
+            .http
+            .as_mut()
+            .and_then(|client| client.portal_history.as_mut())
+        else {
+            return;
+        };
+        let now = Utc::now();
+        let changed = match verified {
+            VerifiedPortalAddress::Dns(ip) => history.remember(ip, now),
+            VerifiedPortalAddress::History(ip) => history.revalidate(ip, now),
+        };
+        if changed && self.store.save_portal_addresses(history).is_err() {
+            self.store.append_log("WARN", "无法保存已验证门户地址");
+        }
     }
 
     fn active_http(&self) -> Option<&dyn HttpTransport> {
@@ -1151,6 +1345,24 @@ impl MonitorEngine {
         }
         let _ = self.store.save_status(&snap);
         self.last_snapshot = Some(snap);
+    }
+}
+
+fn log_portal_diagnostic(
+    store: &Store,
+    last: &mut Option<(String, Instant)>,
+    now: Instant,
+    message: String,
+    timing: std::fmt::Arguments<'_>,
+    always_log: bool,
+) {
+    if always_log
+        || last.as_ref().is_none_or(|(previous, at)| {
+            previous != &message || now.saturating_duration_since(*at) >= PORTAL_DIAGNOSTIC_INTERVAL
+        })
+    {
+        store.append_log("INFO", &format!("{message} {timing}"));
+        *last = Some((message, now));
     }
 }
 
@@ -1233,6 +1445,78 @@ mod tests {
         fn get(&self, url: &str, _timeout: Duration) -> Result<HttpResponse, TransportError> {
             (self.0)(url)
         }
+    }
+
+    #[test]
+    fn online_guardian_learns_portal_address_without_submitting_credentials() {
+        use crate::net::HttpStage;
+
+        struct OnlineCampus {
+            ip: Ipv4Addr,
+            status_checks: Arc<AtomicU32>,
+        }
+        impl HttpTransport for OnlineCampus {
+            fn get(&self, url: &str, _: Duration) -> Result<HttpResponse, TransportError> {
+                assert!(url.contains("robots.txt"));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"User-agent: *".to_vec(),
+                })
+            }
+
+            fn get_with_stage(
+                &self,
+                url: &str,
+                timeout: Duration,
+                stage: &mut HttpStage,
+            ) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/robots.txt") {
+                    *stage = HttpStage::Http;
+                    return self.get(url, timeout);
+                }
+                assert!(url.starts_with("https://login.csust.edu.cn/drcom/chkstatus?"));
+                self.status_checks.fetch_add(1, Ordering::SeqCst);
+                *stage = HttpStage::PortalDnsHttp(self.ip);
+                ok_json(r#"dr1001({"result":1})"#)
+            }
+        }
+
+        let store = isolated_store("portal-address-learning");
+        let cfg = store.load_config().unwrap().unwrap();
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: Arc::new(AtomicU32::new(0)),
+        };
+        let link = wifi
+            .read_link(&cfg.interface_id, &cfg.wifi_profile)
+            .unwrap();
+        let now = Instant::now();
+        let persisted = store.initialize_guard_state().unwrap();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, now),
+            Box::new(|| None),
+        );
+        engine.ensure_http_client(&cfg, &link);
+        let ip = Ipv4Addr::new(192, 168, 7, 221);
+        let checks = Arc::new(AtomicU32::new(0));
+        engine.test_http = Some(Box::new(OnlineCampus {
+            ip,
+            status_checks: checks.clone(),
+        }));
+        engine.tick(now);
+        engine.tick(now + TICK_INTERVAL);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert!(engine.last_snapshot().unwrap().direct_online);
+        assert_eq!(engine.last_snapshot().unwrap().total_attempts, 0);
+        drop(engine);
+        let stored = Store::at(store.root())
+            .load_portal_addresses(PortalNetwork::new(&cfg, &link.dns_servers));
+        assert_eq!(stored.candidates(Utc::now()), vec![ip]);
+        std::fs::remove_dir_all(store.root()).unwrap();
     }
 
     fn ok_json(body: &str) -> Result<HttpResponse, TransportError> {
@@ -1661,7 +1945,30 @@ mod tests {
     }
 
     #[test]
-    fn public_dns_outage_still_inspects_portal_and_authenticates() {
+    fn public_dns_outage_including_gateway_canary_still_authenticates() {
+        use crate::net::HttpStage;
+
+        struct HistoricalPortalHttp(FakeHttp);
+
+        impl HttpTransport for HistoricalPortalHttp {
+            fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+                self.0.get(url, timeout)
+            }
+
+            fn get_with_stage(
+                &self,
+                url: &str,
+                timeout: Duration,
+                stage: &mut HttpStage,
+            ) -> Result<HttpResponse, TransportError> {
+                let response = self.0.get_with_stage(url, timeout, stage);
+                if response.is_ok() && url.starts_with("https://login.csust.edu.cn") {
+                    *stage = HttpStage::PortalHistoryHttp(Ipv4Addr::new(192, 168, 7, 221));
+                }
+                response
+            }
+        }
+
         let store = isolated_store("dns-outage-portal-login");
         let persisted = store.initialize_guard_state().unwrap();
         let login_calls = Arc::new(AtomicU32::new(0));
@@ -1669,12 +1976,23 @@ mod tests {
 
         let http = FakeHttp(Box::new(move |url| {
             if url.contains("robots.txt") {
+                if login_calls_ref.load(Ordering::SeqCst) == 1 {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: b"User-agent: *".to_vec(),
+                    });
+                }
                 Err(TransportError::Dns("公网 DNS 在未认证时不可达".into()))
-            } else if url.contains("223.5.5.5") || url.contains("1.1.1.1") {
-                Err(TransportError::TcpUnreachable("公网 IP 被网关阻断".into()))
-            } else if url.contains("/drcom/chkstatus") {
-                ok_json(r#"dr1001({"result":0,"v4ip":"10.10.20.30"});"#)
             } else if url.contains("msftconnecttest") {
+                Err(TransportError::Dns("网关探测域名也无法解析".into()))
+            } else if url == "http://1.1.1.1/" {
+                Ok(HttpResponse {
+                    status: 302,
+                    headers: vec![("Location".into(), "https://one.one.one.one/".into())],
+                    body: vec![],
+                })
+            } else if url == "http://223.5.5.5/" {
                 Ok(HttpResponse {
                     status: 302,
                     headers: vec![(
@@ -1683,6 +2001,10 @@ mod tests {
                     )],
                     body: vec![],
                 })
+            } else if url == "https://223.5.5.5/" {
+                ok_json("{}")
+            } else if url.contains("/drcom/chkstatus") {
+                ok_json(r#"dr1001({"result":0,"v4ip":"10.10.20.30"});"#)
             } else if url.contains("/loadConfig") {
                 ok_json(
                     r#"dr1001({"result":1,"data":{"en_md5":0,"password_cut":"0","enable_r3":0}})"#,
@@ -1695,10 +2017,11 @@ mod tests {
             }
         }));
 
+        let wifi_disconnect_calls = Arc::new(AtomicU32::new(0));
         let wifi = FakeWifi {
             state: Arc::new(Mutex::new(WifiState::Ready)),
             connect_calls: Arc::new(AtomicU32::new(0)),
-            disconnect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: wifi_disconnect_calls.clone(),
         };
         let t0 = Instant::now();
         let mut engine = MonitorEngine::with_components(
@@ -1707,7 +2030,7 @@ mod tests {
             RecoveryPolicy::new(&persisted, t0),
             Box::new(|| None),
         );
-        engine.test_http = Some(Box::new(http));
+        engine.test_http = Some(Box::new(HistoricalPortalHttp(http)));
 
         engine.tick(t0);
         assert_eq!(
@@ -1716,8 +2039,249 @@ mod tests {
             "公网 DNS 失败但校园门户可达且返回 NeedsLogin 时，必须触发自动登录"
         );
         assert_eq!(engine.last_snapshot().unwrap().state, "正在自愈");
+        assert_eq!(
+            engine.last_snapshot().unwrap().connectivity,
+            Some(ConnectivityKind::DnsFailure)
+        );
+
+        let logs = store.read_recent_logs(20).unwrap();
+        let status_index = logs
+            .iter()
+            .position(|line| line.contains("门户状态诊断：") && line.contains("结果=需要登录"))
+            .expect("认证前应有门户状态诊断");
+        assert!(logs[status_index].contains("门户地址来源=历史IP"));
+        let auth_index = logs
+            .iter()
+            .position(|line| line.contains("门户认证诊断："))
+            .expect("认证提交阶段应写入脱敏诊断");
+        assert!(status_index < auth_index);
+        let auth = &logs[auth_index];
+        assert!(auth.contains("阶段=凭据提交"));
+        assert!(auth.contains("状态查询地址来源=历史IP 当前请求地址来源=历史IP"));
+        assert!(auth.contains("无域名网关探测=已尝试"));
+        assert!(auth.contains("网关HTTP=302 重定向=受信门户 AC=有效 MAC=有效"));
+        assert!(auth.contains("802配置=通过"));
+        assert!(auth.contains("写前闸门=通过"));
+        assert!(auth.contains("提交HTTP=200"));
+        assert!(auth.contains("结果=已接受"));
+        assert!(auth.contains("网关耗时="));
+        for secret in [
+            "20230001",
+            "secret",
+            "10.10.20.30",
+            "10.0.0.1",
+            "192.168.7.221",
+            "aabbccddeeff",
+            "/eportal/",
+        ] {
+            assert!(!auth.contains(secret), "诊断泄露了原始请求信息");
+        }
+
+        engine.tick(t0 + Duration::from_secs(5));
+        assert!(engine.last_snapshot().unwrap().direct_online);
+        let logs = store.read_recent_logs(20).unwrap();
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("认证后外网复核：直连 HTTPS 内容探测通过"))
+        );
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wifi_disconnect_calls.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn transient_internet_failure_correlates_probe_details_portal_and_recovery() {
+        use crate::net::HttpStage;
+
+        struct StagedHttp(FakeHttp);
+        impl HttpTransport for StagedHttp {
+            fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+                self.0.get(url, timeout)
+            }
+
+            fn get_with_stage(
+                &self,
+                url: &str,
+                timeout: Duration,
+                stage: &mut HttpStage,
+            ) -> Result<HttpResponse, TransportError> {
+                let result = self.0.get_with_stage(url, timeout, stage);
+                if matches!(result, Err(TransportError::Timeout(_))) {
+                    *stage = HttpStage::Http;
+                }
+                result
+            }
+        }
+
+        let store = isolated_store("transient-internet-probes");
+        let persisted = store.initialize_guard_state().unwrap();
+        let phase = Arc::new(AtomicU32::new(0));
+        let http_phase = phase.clone();
+        let http = FakeHttp(Box::new(move |url| {
+            if url.contains("/drcom/chkstatus") {
+                return ok_json(r#"dr1001({"result":1})"#);
+            }
+            let failed = http_phase.load(Ordering::SeqCst) == 1;
+            if url.contains("baidu") {
+                if failed {
+                    return Err(TransportError::Tls("证书验证失败\r\n握手终止".into()));
+                }
+                return ok_json("User-agent: *");
+            }
+            assert!(url.contains("microsoft"));
+            if failed {
+                Ok(HttpResponse {
+                    status: 503,
+                    headers: vec![],
+                    body: vec![],
+                })
+            } else {
+                Err(TransportError::Timeout("读取响应超时".into()))
+            }
+        }));
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: Arc::new(AtomicU32::new(0)),
+        };
+        let now = Instant::now();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, now),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(StagedHttp(http)));
+        engine.tick(now);
+        phase.store(1, Ordering::SeqCst);
+        engine.tick(now + 2 * TICK_INTERVAL);
+        engine.tick(now + 3 * TICK_INTERVAL);
+        phase.store(0, Ordering::SeqCst);
+        engine.tick(now + 4 * TICK_INTERVAL);
+        engine.tick(now + 5 * TICK_INTERVAL);
+        phase.store(1, Ordering::SeqCst);
+        engine.tick(now + 6 * TICK_INTERVAL);
+
+        let lines = store.read_recent_logs(40).unwrap();
+        std::fs::remove_dir_all(store.root()).unwrap();
+        let events: Vec<_> = lines.iter().filter(|line| line.contains("事件=")).collect();
+        assert_eq!(
+            events.len(),
+            8,
+            "同一次异常只记录一对首次失败和一对恢复复测，日志为 {lines:#?}"
+        );
+        let ids: Vec<_> = events
+            .iter()
+            .map(|line| {
+                line.split_once("事件=")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_ne!(ids[0], ids[5]);
+        assert_eq!(ids[..5], [ids[0]; 5]);
+        assert_eq!(ids[5..], [ids[5]; 3]);
+        assert!(
+            events[0].contains("外网探针失败：")
+                && events[0].contains("目标=BaiduRobots 网络阶段=TLS 结果=TlsError")
+        );
+        assert!(events[0].contains("证书验证失败\\r\\n握手终止"));
+        assert!(
+            events[1].contains(
+                "目标=MicrosoftRobots 网络阶段=HTTP 结果=HttpStatus(503) 详情=\"HTTP 503\""
+            )
+        );
+        for line in [events[0], events[1], events[3], events[4]] {
+            let elapsed = line
+                .split_once(" 耗时=")
+                .unwrap()
+                .1
+                .strip_suffix("ms")
+                .unwrap();
+            assert!(elapsed.parse::<u64>().is_ok());
+        }
+        assert!(events[2].contains("门户状态诊断：") && events[2].contains("结果=已登录 HTTP=200"));
+        assert!(
+            events[3].contains("外网恢复复测：")
+                && events[3].contains("目标=BaiduRobots 网络阶段=HTTP 结果=Passed")
+        );
+        assert!(events[4].contains("目标=MicrosoftRobots 网络阶段=HTTP 结果=Timeout"));
+        assert!(events[4].contains("读取响应超时"));
+    }
+
+    #[test]
+    fn portal_status_diagnostics_distinguish_dns_and_tcp_without_spam() {
+        let store = isolated_store("portal-transport-diagnostics");
+        let persisted = store.initialize_guard_state().unwrap();
+        let portal_failure = Arc::new(AtomicU32::new(0));
+        let failure = portal_failure.clone();
+        let http = FakeHttp(Box::new(move |url| {
+            if url.contains("robots.txt") {
+                Err(TransportError::Dns("public DNS unavailable".into()))
+            } else if url.contains("/drcom/chkstatus") {
+                match failure.load(Ordering::SeqCst) {
+                    0 => Err(TransportError::Dns(
+                        "dns-private.example 10.10.20.30".into(),
+                    )),
+                    1 => Err(TransportError::Connect("connection-private.example".into())),
+                    _ => Err(TransportError::Tls("tls-private.example".into())),
+                }
+            } else {
+                ok_json("{}")
+            }
+        }));
+        let disconnect_calls = Arc::new(AtomicU32::new(0));
+        let wifi = FakeWifi {
+            state: Arc::new(Mutex::new(WifiState::Ready)),
+            connect_calls: Arc::new(AtomicU32::new(0)),
+            disconnect_calls: disconnect_calls.clone(),
+        };
+        let now = Instant::now();
+        let mut engine = MonitorEngine::with_components(
+            store.clone(),
+            Box::new(wifi),
+            RecoveryPolicy::new(&persisted, now),
+            Box::new(|| None),
+        );
+        engine.test_http = Some(Box::new(http));
+
+        engine.tick(now);
+        engine.tick(now + Duration::from_secs(2));
+        engine.tick(now + Duration::from_secs(60));
+        portal_failure.store(1, Ordering::SeqCst);
+        engine.tick(now + Duration::from_secs(61));
+        portal_failure.store(2, Ordering::SeqCst);
+        engine.tick(now + Duration::from_secs(62));
+
+        let diagnostics: Vec<_> = store
+            .read_recent_logs(20)
+            .unwrap()
+            .into_iter()
+            .filter(|line| line.contains("门户状态诊断："))
+            .collect();
+        let _ = std::fs::remove_dir_all(store.root());
+        assert_eq!(diagnostics.len(), 4);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|line| line.contains("网络阶段=DNS"))
+                .count(),
+            2
+        );
+        assert!(diagnostics.iter().any(|line| line.contains("网络阶段=TCP")));
+        assert!(diagnostics.iter().any(|line| line.contains("网络阶段=TLS")));
+        assert!(
+            diagnostics
+                .iter()
+                .all(|line| line.contains("无域名探针=可达")
+                    && !line.contains("private.example")
+                    && !line.contains("10.10.20.30"))
+        );
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

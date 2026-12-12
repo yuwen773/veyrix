@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use encoding_rs::Encoding;
 use schannel::schannel_cred::{Direction, SchannelCred};
 use schannel::tls_stream::{Builder as TlsBuilder, HandshakeError, TlsStream};
@@ -14,6 +15,8 @@ use url::Url;
 use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};
 use zeroize::Zeroizing;
 
+use crate::portal::PORTAL_HOST;
+use crate::store::PortalAddressHistory;
 use crate::wifi::WifiLink;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -21,6 +24,8 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(450);
 const UDP_DNS_BLOCK_BACKOFF: Duration = Duration::from_secs(30);
+const CAMPUS_DNS_BUDGET: Duration = Duration::from_millis(900);
+const CAMPUS_DEFAULT_ROUTE_PREFERENCE: Duration = Duration::from_secs(180);
 /// 跨厂商公共 DoH IPv4 端点（均由 SChannel 验证指定服务身份，绝不关闭 TLS 校验）。
 pub const DOH_SERVER_IPS: [Ipv4Addr; 2] = [
     Ipv4Addr::new(223, 5, 5, 5), // AliDNS
@@ -85,13 +90,80 @@ impl std::fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum HttpStage {
+    #[default]
+    Unknown,
+    Setup,
+    Dns,
+    CampusDns(CampusDnsDiagnostic),
+    Tcp,
+    Tls,
+    BeforeWrite,
+    Http,
+    PortalDnsHttp(Ipv4Addr),
+    PortalSameLinkHttp,
+    PortalHistoryHttp(Ipv4Addr),
+    PortalHistoryFailed(CampusDnsDiagnostic),
+}
+
+impl std::fmt::Display for HttpStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Unknown => "未知",
+            Self::Setup => "准备请求",
+            Self::Dns => "DNS",
+            Self::CampusDns(diagnostic) => return write!(f, "DNS（{diagnostic}）"),
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+            Self::BeforeWrite => "发送前",
+            Self::Http | Self::PortalDnsHttp(_) | Self::PortalSameLinkHttp => "HTTP",
+            Self::PortalHistoryHttp(_) => "HTTP（历史门户地址）",
+            Self::PortalHistoryFailed(diagnostic) => {
+                return write!(f, "DNS（{diagnostic} 历史门户地址未通过 TCP/TLS）");
+            }
+        };
+        f.write_str(label)
+    }
+}
+
+impl HttpStage {
+    pub(crate) fn portal_address_source(self) -> &'static str {
+        match self {
+            Self::PortalDnsHttp(_) => "校园DNS",
+            Self::PortalSameLinkHttp => "本次连接缓存",
+            Self::PortalHistoryHttp(_) => "历史IP",
+            Self::PortalHistoryFailed(_) => "历史IP连接失败",
+            _ => "未确认",
+        }
+    }
+}
+
 pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError>;
+    fn get_with_stage(
+        &self,
+        url: &str,
+        timeout: Duration,
+        stage: &mut HttpStage,
+    ) -> Result<HttpResponse, TransportError> {
+        let result = self.get(url, timeout);
+        *stage = match &result {
+            Ok(_) | Err(TransportError::InvalidResponse(_)) => HttpStage::Http,
+            Err(TransportError::Dns(_)) => HttpStage::Dns,
+            Err(TransportError::Connect(_) | TransportError::TcpUnreachable(_)) => HttpStage::Tcp,
+            Err(TransportError::Tls(_)) => HttpStage::Tls,
+            _ => HttpStage::Unknown,
+        };
+        result
+    }
+
     #[cfg(not(test))]
     fn submit(
         &self,
         url: &str,
         timeout: Duration,
+        stage: &mut HttpStage,
         before_write: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<HttpResponse, TransportError>;
 
@@ -100,10 +172,12 @@ pub trait HttpTransport: Send + Sync {
         &self,
         url: &str,
         timeout: Duration,
+        stage: &mut HttpStage,
         before_write: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<HttpResponse, TransportError> {
+        *stage = HttpStage::BeforeWrite;
         before_write().map_err(TransportError::SubmitAborted)?;
-        self.get(url, timeout)
+        self.get_with_stage(url, timeout, stage)
     }
 }
 
@@ -114,6 +188,15 @@ pub struct DirectHttpClient {
     dns_servers: Vec<Ipv4Addr>,
     dns_cache: Mutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>>,
     dns_backoff: Mutex<DnsBackoff>,
+    campus_dns_preference: Mutex<CampusDnsPreference>,
+    pub(crate) portal_history: Option<PortalAddressHistory>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AddressSource {
+    Dns,
+    SameLinkCache,
+    PortalHistory(CampusDnsDiagnostic),
 }
 
 /// UDP:53 直连失败后的退避窗口（常见于 TUN 的 WFP 拦截），避免每轮探测都白等超时。
@@ -134,19 +217,173 @@ impl DnsBackoff {
 
 /// 三级 DNS 的后端抽象：真实实现走绑定网卡的 UDP/系统解析/DoH，测试可用假实现。
 pub(crate) trait DnsBackends {
-    fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration)
-    -> Result<Vec<Ipv4Addr>, String>;
+    fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration) -> io::Result<Vec<Ipv4Addr>>;
     /// 仅用于校园域名在绑定网卡 UDP:53 被 TUN/WFP 拦截时的受限回退（仍只查询网卡配置的校园 DNS）。
     fn udp_unbound(
         &self,
         _host: &str,
         _server: Ipv4Addr,
         _timeout: Duration,
-    ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+    ) -> Option<io::Result<Vec<Ipv4Addr>>> {
         None
     }
     fn system(&self, host: &str, budget: Duration) -> Option<Vec<Ipv4Addr>>;
     fn doh(&self, host: &str, timeout: Duration) -> Result<Vec<Ipv4Addr>, TransportError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CampusDnsPath {
+    Wifi,
+    DefaultRoute,
+}
+
+#[derive(Default)]
+struct CampusDnsPreference {
+    default_route_until: Option<Instant>,
+}
+
+impl CampusDnsPreference {
+    fn first_path(&self, now: Instant) -> CampusDnsPath {
+        if self.default_route_until.is_some_and(|until| now < until) {
+            CampusDnsPath::DefaultRoute
+        } else {
+            CampusDnsPath::Wifi
+        }
+    }
+
+    fn record_success(&mut self, first: CampusDnsPath, used: CampusDnsPath, now: Instant) {
+        match (first, used) {
+            (_, CampusDnsPath::Wifi) => self.default_route_until = None,
+            (CampusDnsPath::Wifi, CampusDnsPath::DefaultRoute) => {
+                self.default_route_until = Some(now + CAMPUS_DEFAULT_ROUTE_PREFERENCE);
+            }
+            (CampusDnsPath::DefaultRoute, CampusDnsPath::DefaultRoute) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CampusDnsFailure {
+    #[default]
+    NotAttempted,
+    NoServers,
+    Timeout,
+    AccessDenied,
+    NoAddress,
+    InvalidReply,
+    Io,
+    Mixed,
+}
+
+impl CampusDnsFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "未尝试",
+            Self::NoServers => "无校园 DNS 服务器",
+            Self::Timeout => "超时",
+            Self::AccessDenied => "访问被拒绝",
+            Self::NoAddress => "无可用地址",
+            Self::InvalidReply => "DNS 响应异常",
+            Self::Io => "网络 I/O 失败",
+            Self::Mixed => "各服务器失败原因不同",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CampusDnsDiagnostic {
+    wifi: CampusDnsFailure,
+    default_route: CampusDnsFailure,
+}
+
+impl std::fmt::Display for CampusDnsDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Wi-Fi直查={} 默认路由={}",
+            self.wifi.label(),
+            self.default_route.label(),
+        )
+    }
+}
+
+fn resolve_campus_dns(
+    backends: &dyn DnsBackends,
+    host: &str,
+    request_deadline: Instant,
+    first_path: CampusDnsPath,
+    servers: &[Ipv4Addr],
+) -> Result<(CampusDnsPath, Vec<Ipv4Addr>), CampusDnsDiagnostic> {
+    let now = Instant::now();
+    let budget = (request_deadline.saturating_duration_since(now) / 2).min(CAMPUS_DNS_BUDGET);
+    let deadline = now + budget;
+    let wifi = CampusDnsPath::Wifi;
+    let default = CampusDnsPath::DefaultRoute;
+    let paths = if first_path == wifi {
+        [wifi, default]
+    } else {
+        [default, wifi]
+    };
+    let servers = &servers[..servers.len().min(2)];
+    let mut diagnostic = CampusDnsDiagnostic::default();
+    for (index, path) in paths.into_iter().enumerate() {
+        // Reserve half the DNS budget for the other path, and leave time for TCP/TLS.
+        let path_deadline = if index == 0 {
+            now + budget / 2
+        } else {
+            deadline
+        };
+        match query_campus_dns_path(backends, host, path, path_deadline, servers) {
+            Ok(addrs) => return Ok((path, addrs)),
+            Err(failure) => match path {
+                CampusDnsPath::Wifi => diagnostic.wifi = failure,
+                CampusDnsPath::DefaultRoute => diagnostic.default_route = failure,
+            },
+        }
+    }
+    Err(diagnostic)
+}
+
+fn query_campus_dns_path(
+    backends: &dyn DnsBackends,
+    host: &str,
+    path: CampusDnsPath,
+    deadline: Instant,
+    servers: &[Ipv4Addr],
+) -> Result<Vec<Ipv4Addr>, CampusDnsFailure> {
+    if servers.is_empty() {
+        return Err(CampusDnsFailure::NoServers);
+    }
+    let mut path_failure = CampusDnsFailure::NotAttempted;
+    for (index, &server) in servers.iter().enumerate() {
+        let Ok(remaining) = remaining_until(deadline) else {
+            break;
+        };
+        let timeout = (remaining / (servers.len() - index) as u32).min(DNS_QUERY_TIMEOUT);
+        let result = match path {
+            CampusDnsPath::Wifi => Some(backends.udp(host, server, timeout)),
+            CampusDnsPath::DefaultRoute => backends.udp_unbound(host, server, timeout),
+        };
+        let failure = match result {
+            None => break,
+            Some(Ok(_)) if Instant::now() >= deadline => CampusDnsFailure::Timeout,
+            Some(Ok(addrs)) if !addrs.is_empty() => return Ok(addrs),
+            Some(Ok(_)) => CampusDnsFailure::NoAddress,
+            Some(Err(err)) if is_timeout_io(&err) => CampusDnsFailure::Timeout,
+            Some(Err(err)) => match err.kind() {
+                io::ErrorKind::PermissionDenied => CampusDnsFailure::AccessDenied,
+                io::ErrorKind::InvalidData => CampusDnsFailure::InvalidReply,
+                _ => CampusDnsFailure::Io,
+            },
+        };
+        path_failure = if path_failure == CampusDnsFailure::NotAttempted || path_failure == failure
+        {
+            failure
+        } else {
+            CampusDnsFailure::Mixed
+        };
+    }
+    Err(path_failure)
 }
 
 pub(crate) struct TierOutcome {
@@ -161,7 +398,7 @@ pub(crate) fn is_campus_local_host(host: &str) -> bool {
         || normalized.eq_ignore_ascii_case("csust.edu.cn")
 }
 
-/// 纯编排：Tier1 绑定网卡 UDP:53 → Tier2 系统解析（剔除 Fake-IP）→ Tier3 绑定网卡 DoH。
+/// 公网 DNS：绑定网卡 UDP:53 → 系统解析（剔除 Fake-IP）→ 绑定网卡 DoH。
 /// 解析阶段的任何失败都归为 `TransportError::Dns`，绝不冒充“链路/门户故障”，
 /// 这样策略层才能把纯 DNS 故障与真实断网区分开。
 pub(crate) fn resolve_with_tiers(
@@ -174,8 +411,7 @@ pub(crate) fn resolve_with_tiers(
     let mut last_err = String::from("无可用 DNS 响应");
     let mut udp_attempted = false;
 
-    let local_only = is_campus_local_host(host);
-    if (local_only || !skip_udp) && !udp_servers.is_empty() {
+    if !skip_udp {
         for &dns in udp_servers.iter().take(2) {
             let Ok(remaining) = remaining_until(deadline) else {
                 break;
@@ -195,31 +431,7 @@ pub(crate) fn resolve_with_tiers(
         }
     }
 
-    // 校园域名的物理网卡直发 UDP:53 若被 TUN 的 WFP 规则拦截，仍仅向网卡配置的校园 DNS
-    // 发起未绑定 UDP 回退（绝不走系统全局解析或公网 DoH）；响应仍过滤 Fake-IP，后续 TCP/TLS
-    // 仍强制绑定物理 Wi-Fi 网卡。
-    if local_only && !udp_servers.is_empty() {
-        for &dns in udp_servers.iter().take(2) {
-            let Ok(remaining) = remaining_until(deadline) else {
-                break;
-            };
-            let query_timeout = remaining.min(DNS_QUERY_TIMEOUT);
-            match backends.udp_unbound(host, dns, query_timeout) {
-                Some(Ok(addrs)) if !addrs.is_empty() && Instant::now() < deadline => {
-                    return TierOutcome {
-                        result: Ok(addrs),
-                        udp_failed: false,
-                    };
-                }
-                Some(Ok(_)) => last_err = format!("DNS {dns}（未绑定回退）返回空地址列表"),
-                Some(Err(e)) => last_err = format!("DNS {dns}（未绑定回退）: {e}"),
-                None => {}
-            }
-        }
-    }
-
-    if !local_only
-        && let Ok(remaining) = remaining_until(deadline)
+    if let Ok(remaining) = remaining_until(deadline)
         && let Some(addrs) = backends.system(host, (remaining / 2).min(DNS_QUERY_TIMEOUT))
         && Instant::now() < deadline
     {
@@ -229,8 +441,7 @@ pub(crate) fn resolve_with_tiers(
         };
     }
 
-    if !local_only
-        && let Ok(remaining) = remaining_until(deadline)
+    if let Ok(remaining) = remaining_until(deadline)
         && let Ok(doh_addrs) = backends.doh(host, remaining.min(Duration::from_secs(1)))
         && !doh_addrs.is_empty()
         && Instant::now() < deadline
@@ -246,17 +457,12 @@ pub(crate) fn resolve_with_tiers(
     }
     TierOutcome {
         result: Err(TransportError::Dns(last_err)),
-        udp_failed: udp_attempted && !local_only,
+        udp_failed: udp_attempted,
     }
 }
 
 impl DnsBackends for DirectHttpClient {
-    fn udp(
-        &self,
-        host: &str,
-        server: Ipv4Addr,
-        timeout: Duration,
-    ) -> Result<Vec<Ipv4Addr>, String> {
+    fn udp(&self, host: &str, server: Ipv4Addr, timeout: Duration) -> io::Result<Vec<Ipv4Addr>> {
         self.query_dns_server(host, server, timeout, true)
     }
 
@@ -265,7 +471,7 @@ impl DnsBackends for DirectHttpClient {
         host: &str,
         server: Ipv4Addr,
         timeout: Duration,
-    ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+    ) -> Option<io::Result<Vec<Ipv4Addr>>> {
         Some(self.query_dns_server(host, server, timeout, false))
     }
 
@@ -292,6 +498,8 @@ impl DirectHttpClient {
             dns_servers: link.dns_servers.clone(),
             dns_cache: Mutex::new(HashMap::new()),
             dns_backoff: Mutex::new(DnsBackoff::default()),
+            campus_dns_preference: Mutex::new(CampusDnsPreference::default()),
+            portal_history: None,
         })
     }
 
@@ -301,9 +509,16 @@ impl DirectHttpClient {
             && link.dns_servers == self.dns_servers
     }
 
-    fn resolve_host(&self, host: &str, deadline: Instant) -> Result<Vec<Ipv4Addr>, TransportError> {
+    fn resolve_host(
+        &self,
+        resolver: &dyn DnsBackends,
+        host: &str,
+        deadline: Instant,
+        stage: &mut HttpStage,
+        allow_portal_history: bool,
+    ) -> Result<(Vec<Ipv4Addr>, AddressSource), TransportError> {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return Ok(vec![ip]);
+            return Ok((vec![ip], AddressSource::Dns));
         }
         let key = host.to_ascii_lowercase();
         let mut stale_campus_addrs = None;
@@ -311,7 +526,7 @@ impl DirectHttpClient {
             && let Some((until, addrs)) = cache.get(&key)
         {
             if *until > Instant::now() {
-                return Ok(addrs.clone());
+                return Ok((addrs.clone(), AddressSource::Dns));
             }
             if is_campus_local_host(host) && !addrs.is_empty() {
                 stale_campus_addrs = Some(addrs.clone());
@@ -319,35 +534,48 @@ impl DirectHttpClient {
         }
 
         let now = Instant::now();
+        if is_campus_local_host(host) {
+            let first = self
+                .campus_dns_preference
+                .lock()
+                .map_or(CampusDnsPath::Wifi, |preference| preference.first_path(now));
+            return match resolve_campus_dns(resolver, host, deadline, first, &self.dns_servers) {
+                Ok((path, addrs)) => {
+                    if let Ok(mut preference) = self.campus_dns_preference.lock() {
+                        preference.record_success(first, path, Instant::now());
+                    }
+                    Ok((self.cache_dns(key, addrs), AddressSource::Dns))
+                }
+                Err(diagnostic) => {
+                    if allow_portal_history && let Some(history) = &self.portal_history {
+                        let addrs = history.candidates(Utc::now());
+                        if !addrs.is_empty() {
+                            return Ok((addrs, AddressSource::PortalHistory(diagnostic)));
+                        }
+                    }
+                    // Keep the same-association cache available for the TLS-verified portal request.
+                    if let Some(addrs) = stale_campus_addrs {
+                        return Ok((addrs, AddressSource::SameLinkCache));
+                    }
+                    *stage = HttpStage::CampusDns(diagnostic);
+                    Err(TransportError::Dns(diagnostic.to_string()))
+                }
+            };
+        }
         let skip_udp = self
             .dns_backoff
             .lock()
             .map(|backoff| backoff.active(now))
             .unwrap_or(false);
-        // 若已有同关联校园旧 IP，限制本次刷新 DNS 的预算，确保校园 DNS 超时后仍留足时间执行 TCP/TLS 探测。
-        let dns_deadline = if stale_campus_addrs.is_some() {
-            deadline.min(now + Duration::from_millis(900))
-        } else {
-            deadline
-        };
-        let outcome = resolve_with_tiers(self, host, dns_deadline, skip_udp, &self.dns_servers);
+        let outcome = resolve_with_tiers(resolver, host, deadline, skip_udp, &self.dns_servers);
         if outcome.udp_failed
             && let Ok(mut backoff) = self.dns_backoff.lock()
         {
             backoff.note_udp_failure(Instant::now());
         }
-        match outcome.result {
-            Ok(addrs) => Ok(self.cache_dns(key, addrs)),
-            Err(err) => {
-                // 仅限当前同一 Wi-Fi 关联上已通过校园 DNS 解析过的校园主机：
-                // 当链路假死导致校园 DNS 也超时时，复用同关联旧 IP 以便直接探测 TCP/TLS（仍校验证书域名），
-                // 既不回退公网 DoH，也不会把真链路黑洞掩盖成单纯 DNS 错误。
-                if let Some(addrs) = stale_campus_addrs {
-                    return Ok(addrs);
-                }
-                Err(err)
-            }
-        }
+        outcome
+            .result
+            .map(|addrs| (self.cache_dns(key, addrs), AddressSource::Dns))
     }
 
     fn cache_dns(&self, key: String, addrs: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
@@ -400,30 +628,29 @@ impl DirectHttpClient {
         dns_server: Ipv4Addr,
         timeout: Duration,
         pinned: bool,
-    ) -> Result<Vec<Ipv4Addr>, String> {
+    ) -> io::Result<Vec<Ipv4Addr>> {
         let deadline = Instant::now() + timeout;
-        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| e.to_string())?;
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         if pinned {
-            pin_socket_v4(&sock, self.if_index, self.local_ip).map_err(|e| e.to_string())?;
+            pin_socket_v4(&sock, self.if_index, self.local_ip)?;
         }
         let udp: UdpSocket = sock.into();
-        udp.set_write_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-        udp.connect(SocketAddr::V4(SocketAddrV4::new(dns_server, 53)))
-            .map_err(|e| e.to_string())?;
+        udp.set_write_timeout(Some(timeout))?;
+        udp.connect(SocketAddr::V4(SocketAddrV4::new(dns_server, 53)))?;
 
         let tx_id = pseudo_rand_u16();
-        let query = build_dns_a_query(host, tx_id)?;
-        udp.send(&query).map_err(|e| e.to_string())?;
+        let query = build_dns_a_query(host, tx_id)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        udp.send(&query)?;
 
-        let remaining = remaining_until(deadline).map_err(|e| e.to_string())?;
-        udp.set_read_timeout(Some(remaining))
-            .map_err(|e| e.to_string())?;
+        let remaining = remaining_until(deadline)
+            .map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?;
+        udp.set_read_timeout(Some(remaining))?;
         let mut buf = [0u8; 4096];
-        let n = udp.recv(&mut buf).map_err(|e| e.to_string())?;
-        remaining_until(deadline).map_err(|e| e.to_string())?;
+        let n = udp.recv(&mut buf)?;
+        remaining_until(deadline).map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?;
         parse_dns_a_response(&buf[..n], tx_id, host)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     fn connect_tcp(
@@ -464,17 +691,27 @@ impl DirectHttpClient {
 
 impl HttpTransport for DirectHttpClient {
     fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
-        self.request(url, timeout, &mut || Ok(()))
+        self.get_with_stage(url, timeout, &mut HttpStage::Unknown)
+    }
+
+    fn get_with_stage(
+        &self,
+        url: &str,
+        timeout: Duration,
+        stage: &mut HttpStage,
+    ) -> Result<HttpResponse, TransportError> {
+        self.request(url, timeout, stage, &mut || Ok(()))
     }
 
     fn submit(
         &self,
         url: &str,
         timeout: Duration,
+        stage: &mut HttpStage,
         before_write: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<HttpResponse, TransportError> {
         let mut submitted = false;
-        let result = self.request(url, timeout, &mut || {
+        let result = self.request(url, timeout, stage, &mut || {
             before_write()?;
             submitted = true;
             Ok(())
@@ -493,9 +730,11 @@ impl DirectHttpClient {
         &self,
         raw_url: &str,
         timeout: Duration,
+        stage: &mut HttpStage,
         before_write: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<HttpResponse, TransportError> {
         let deadline = Instant::now() + timeout;
+        *stage = HttpStage::Setup;
         // Callers supply an encoded query. Keep it out of Url's unzeroized allocation.
         let (base_url, query) = raw_url
             .split_once('?')
@@ -522,22 +761,78 @@ impl DirectHttpClient {
             return Err(TransportError::InvalidUrl("请求查询参数未编码".into()));
         }
 
-        let addrs = self.resolve_host(host, deadline)?;
-        let tcp = self.connect_tcp(&addrs, port, deadline)?;
-        let mut stream: Box<dyn HttpStream> = if scheme == "https" {
-            Box::new(connect_tls(tcp, host, deadline)?)
-        } else {
-            Box::new(DeadlineStream { tcp, deadline })
+        *stage = HttpStage::Dns;
+        let is_portal = scheme == "https" && host == PORTAL_HOST && matches!(port, 443 | 802);
+        let (addrs, source) = self.resolve_host(self, host, deadline, stage, is_portal)?;
+        let (mut stream, http_stage): (Box<dyn HttpStream>, _) = match source {
+            AddressSource::PortalHistory(diagnostic) => {
+                *stage = HttpStage::PortalHistoryFailed(diagnostic);
+                let (ip, tls) = self
+                    .connect_portal_history(&addrs, host, port, deadline)
+                    .ok_or_else(|| TransportError::Dns(stage.to_string()))?;
+                (Box::new(tls), HttpStage::PortalHistoryHttp(ip))
+            }
+            _ => {
+                *stage = HttpStage::Tcp;
+                let tcp = self.connect_tcp(&addrs, port, deadline)?;
+                let observed_peer = match tcp.peer_addr() {
+                    Ok(SocketAddr::V4(peer)) if is_portal && source == AddressSource::Dns => {
+                        HttpStage::PortalDnsHttp(*peer.ip())
+                    }
+                    _ if is_portal && source == AddressSource::SameLinkCache => {
+                        HttpStage::PortalSameLinkHttp
+                    }
+                    _ => HttpStage::Http,
+                };
+                if scheme == "https" {
+                    *stage = HttpStage::Tls;
+                    (Box::new(connect_tls(tcp, host, deadline)?), observed_peer)
+                } else {
+                    (Box::new(DeadlineStream { tcp, deadline }), observed_peer)
+                }
+            }
         };
         let path = parsed.path();
         let query_separator = if query.is_some() { "?" } else { "" };
         let request = Zeroizing::new(format!(
             "GET {path}{query_separator}{raw_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Veyrix/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         ));
+        *stage = HttpStage::BeforeWrite;
         remaining_until(deadline)?;
         before_write().map_err(TransportError::SubmitAborted)?;
+        *stage = http_stage;
         send_and_read_http(&mut stream, request.as_bytes(), deadline)
     }
+
+    fn connect_portal_history(
+        &self,
+        addrs: &[Ipv4Addr],
+        host: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> Option<(Ipv4Addr, TlsStream<DeadlineStream>)> {
+        let (ip, mut tls) = try_portal_addresses(addrs, deadline, |addr, attempt_deadline| {
+            let tcp = self.connect_tcp(&[addr], port, attempt_deadline)?;
+            Ok((addr, connect_tls(tcp, host, attempt_deadline)?))
+        })?;
+        tls.get_mut().deadline = deadline;
+        Some((ip, tls))
+    }
+}
+
+fn try_portal_addresses<T>(
+    addrs: &[Ipv4Addr],
+    deadline: Instant,
+    mut connect: impl FnMut(Ipv4Addr, Instant) -> Result<T, TransportError>,
+) -> Option<T> {
+    for (index, &addr) in addrs.iter().enumerate() {
+        let remaining = remaining_until(deadline).ok()?;
+        let attempt_deadline = deadline - remaining + remaining / (addrs.len() - index) as u32;
+        if let Ok(connection) = connect(addr, attempt_deadline) {
+            return Some(connection);
+        }
+    }
+    None
 }
 
 trait HttpStream: Read + Write {}
@@ -789,7 +1084,7 @@ fn read_chunked_body<S: Read>(
             .map_err(|_| TransportError::InvalidResponse("分块大小不是有效 ASCII".into()))?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| TransportError::InvalidResponse(format!("无效的分块大小：{hex_part}")))?;
+            .map_err(|_| TransportError::InvalidResponse("分块大小不是有效十六进制数".into()))?;
         cursor = line_end + 2;
 
         if chunk_size == 0 {
@@ -830,9 +1125,7 @@ pub fn parse_response_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), 
     let mut parts = status_line.split_whitespace();
     let version = parts.next().unwrap_or("");
     if !version.starts_with("HTTP/1.") {
-        return Err(TransportError::InvalidResponse(format!(
-            "非 HTTP/1.x 响应：{version}"
-        )));
+        return Err(TransportError::InvalidResponse("非 HTTP/1.x 响应".into()));
     }
     let status: u16 = parts
         .next()
@@ -1272,6 +1565,7 @@ mod tests {
         udp_unbound_calls: std::sync::atomic::AtomicU32,
         system_calls: std::sync::atomic::AtomicU32,
         doh_calls: std::sync::atomic::AtomicU32,
+        udp_budgets: Mutex<Vec<Duration>>,
     }
 
     impl FakeDns {
@@ -1289,6 +1583,7 @@ mod tests {
                 udp_unbound_calls: std::sync::atomic::AtomicU32::new(0),
                 system_calls: std::sync::atomic::AtomicU32::new(0),
                 doh_calls: std::sync::atomic::AtomicU32::new(0),
+                udp_budgets: Mutex::new(Vec::new()),
             }
         }
 
@@ -1316,11 +1611,12 @@ mod tests {
             &self,
             _host: &str,
             _server: Ipv4Addr,
-            _timeout: Duration,
-        ) -> Result<Vec<Ipv4Addr>, String> {
+            timeout: Duration,
+        ) -> io::Result<Vec<Ipv4Addr>> {
+            self.udp_budgets.lock().unwrap().push(timeout);
             self.udp_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.udp.clone()
+            self.udp.clone().map_err(io::Error::other)
         }
 
         fn udp_unbound(
@@ -1328,11 +1624,11 @@ mod tests {
             _host: &str,
             _server: Ipv4Addr,
             _timeout: Duration,
-        ) -> Option<Result<Vec<Ipv4Addr>, String>> {
+        ) -> Option<io::Result<Vec<Ipv4Addr>>> {
             self.udp_unbound.as_ref().map(|res| {
                 self.udp_unbound_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                res.clone()
+                res.clone().map_err(io::Error::other)
             })
         }
 
@@ -1473,26 +1769,30 @@ mod tests {
     }
 
     #[test]
-    fn campus_lookup_uses_wifi_dns_even_during_public_backoff() {
+    fn campus_failure_reports_both_paths_without_public_fallback() {
         let backend = FakeDns::new(
             Err("campus DNS unavailable".into()),
             Some(vec![Ipv4Addr::new(10, 0, 0, 4)]),
             Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
-        );
+        )
+        .with_udp_unbound(Ok(vec![]));
         let nameserver = Ipv4Addr::new(192, 168, 1, 1);
-        let outcome = resolve_with_tiers(
+        let failure = resolve_campus_dns(
             &backend,
             "LOGIN.CSUST.EDU.CN.",
             Instant::now() + Duration::from_secs(1),
-            true,
+            CampusDnsPath::Wifi,
             &[nameserver],
-        );
-        assert!(matches!(outcome.result, Err(TransportError::Dns(_))));
-        assert!(
-            !outcome.udp_failed,
-            "campus failure cannot update public backoff"
-        );
+        )
+        .unwrap_err();
         assert_eq!(backend.calls(), (1, 0, 0));
+        assert_eq!(backend.unbound_calls(), 1);
+        assert_eq!(failure.wifi, CampusDnsFailure::Io);
+        assert_eq!(failure.default_route, CampusDnsFailure::NoAddress);
+        assert_eq!(
+            HttpStage::CampusDns(failure).to_string(),
+            "DNS（Wi-Fi直查=网络 I/O 失败 默认路由=无可用地址）"
+        );
     }
 
     #[test]
@@ -1504,17 +1804,24 @@ mod tests {
             Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
         )
         .with_udp_unbound(Ok(campus_ip.clone()));
-        let outcome = resolve_with_tiers(
+        let (path, addresses) = resolve_campus_dns(
             &backend,
             "login.csust.edu.cn",
             tier_deadline(),
-            true,
-            &[Ipv4Addr::new(10, 255, 255, 25)],
-        );
-        assert_eq!(outcome.result.unwrap(), campus_ip);
-        assert!(!outcome.udp_failed);
-        assert_eq!(backend.calls(), (1, 0, 0));
+            CampusDnsPath::Wifi,
+            &[
+                Ipv4Addr::new(10, 255, 255, 25),
+                Ipv4Addr::new(10, 255, 255, 26),
+            ],
+        )
+        .unwrap();
+        assert_eq!(path, CampusDnsPath::DefaultRoute);
+        assert_eq!(addresses, campus_ip);
+        assert_eq!(backend.calls(), (2, 0, 0));
         assert_eq!(backend.unbound_calls(), 1);
+        let budgets = backend.udp_budgets.lock().unwrap();
+        assert!(budgets[0] <= CAMPUS_DNS_BUDGET / 4);
+        assert!(budgets[1] <= CAMPUS_DNS_BUDGET / 2);
     }
 
     #[test]
@@ -1526,16 +1833,59 @@ mod tests {
             Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]),
         )
         .with_udp_unbound(Ok(vec![Ipv4Addr::new(192, 168, 7, 222)]));
-        let outcome = resolve_with_tiers(
+        let (path, addresses) = resolve_campus_dns(
             &backend,
             "login.csust.edu.cn",
             tier_deadline(),
-            false,
+            CampusDnsPath::Wifi,
             &[Ipv4Addr::new(10, 255, 255, 25)],
-        );
-        assert_eq!(outcome.result.unwrap(), campus_ip);
+        )
+        .unwrap();
+        assert_eq!(path, CampusDnsPath::Wifi);
+        assert_eq!(addresses, campus_ip);
         assert_eq!(backend.calls(), (1, 0, 0));
         assert_eq!(backend.unbound_calls(), 0);
+    }
+
+    #[test]
+    fn campus_default_route_preference_expires_and_can_recover_to_wifi_early() {
+        let now = Instant::now();
+        let mut preference = CampusDnsPreference::default();
+        assert_eq!(preference.first_path(now), CampusDnsPath::Wifi);
+        preference.record_success(CampusDnsPath::Wifi, CampusDnsPath::DefaultRoute, now);
+        let after_cache_expiry = now + DNS_CACHE_TTL;
+        assert_eq!(
+            preference.first_path(after_cache_expiry),
+            CampusDnsPath::DefaultRoute
+        );
+        preference.record_success(
+            CampusDnsPath::DefaultRoute,
+            CampusDnsPath::DefaultRoute,
+            after_cache_expiry,
+        );
+        assert_eq!(
+            preference.first_path(now + CAMPUS_DEFAULT_ROUTE_PREFERENCE),
+            CampusDnsPath::Wifi
+        );
+
+        let backend = FakeDns::new(Ok(real_ip()), None, Ok(vec![]))
+            .with_udp_unbound(Err("default route unavailable".into()));
+        let (used, _) = resolve_campus_dns(
+            &backend,
+            "login.csust.edu.cn",
+            tier_deadline(),
+            preference.first_path(after_cache_expiry),
+            &[Ipv4Addr::new(10, 255, 255, 25)],
+        )
+        .unwrap();
+        assert_eq!(used, CampusDnsPath::Wifi);
+        assert_eq!(backend.unbound_calls(), 1);
+        assert_eq!(backend.calls(), (1, 0, 0));
+        preference.record_success(CampusDnsPath::DefaultRoute, used, after_cache_expiry);
+        assert_eq!(
+            preference.first_path(after_cache_expiry),
+            CampusDnsPath::Wifi
+        );
     }
 
     #[test]
@@ -1644,18 +1994,142 @@ mod tests {
                 ),
             ])),
             dns_backoff: Mutex::new(DnsBackoff::default()),
+            campus_dns_preference: Mutex::new(CampusDnsPreference::default()),
+            portal_history: None,
         };
 
         let expired_deadline = Instant::now() - Duration::from_millis(1);
         assert_eq!(
             client
-                .resolve_host("login.csust.edu.cn", expired_deadline)
-                .unwrap(),
+                .resolve_host(
+                    &client,
+                    PORTAL_HOST,
+                    expired_deadline,
+                    &mut HttpStage::Dns,
+                    true
+                )
+                .unwrap()
+                .0,
             vec![Ipv4Addr::new(10, 255, 255, 10)]
         );
         assert!(matches!(
-            client.resolve_host("www.baidu.com", expired_deadline),
+            client.resolve_host(
+                &client,
+                "www.baidu.com",
+                expired_deadline,
+                &mut HttpStage::Dns,
+                false
+            ),
             Err(TransportError::Dns(_))
         ));
+    }
+
+    #[test]
+    fn portal_address_history_is_used_only_after_both_campus_dns_paths_fail() {
+        use crate::store::{Config, PortalNetwork, Store};
+        use crate::wifi::WifiState;
+
+        let root = std::env::temp_dir().join(format!(
+            "veyrix-portal-history-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let store = Store::at(&root);
+        store.ensure_dirs().unwrap();
+        let cfg = Config {
+            enabled: true,
+            interface_id: "12345678-9abc-def0-1234-56789abcdef0".into(),
+            wifi_profile: "csust-bg".into(),
+            reclaim_other_profiles: true,
+            ignore_profiles: vec![],
+            allow_active_disconnect: false,
+            keep_awake_on_ac: false,
+            portal_origin: crate::portal::PORTAL_ORIGIN.into(),
+        };
+        let dns_servers = vec![
+            Ipv4Addr::new(10, 255, 255, 25),
+            Ipv4Addr::new(10, 255, 255, 26),
+        ];
+        let previous = Ipv4Addr::new(192, 168, 7, 221);
+        let fresh = Ipv4Addr::new(192, 168, 7, 222);
+        let scope = PortalNetwork::new(&cfg, &dns_servers);
+        let mut history = store.load_portal_addresses(scope);
+        assert!(history.remember(previous, Utc::now()));
+        store.save_portal_addresses(&history).unwrap();
+        drop((history, store));
+
+        let link = WifiLink {
+            state: WifiState::Ready,
+            address: Some(Ipv4Addr::new(10, 42, 1, 8)),
+            if_index: 14,
+            dns_servers: dns_servers.into_iter().rev().collect(),
+        };
+        let store = Store::at(&root);
+        let mut restarted = DirectHttpClient::from_link(&link).unwrap();
+        restarted.portal_history =
+            Some(store.load_portal_addresses(PortalNetwork::new(&cfg, &link.dns_servers)));
+        let blocked = FakeDns::new(Err("Wi-Fi DNS failed".into()), None, Ok(vec![]))
+            .with_udp_unbound(Err("default route DNS failed".into()));
+
+        let (addresses, source) = restarted
+            .resolve_host(
+                &blocked,
+                PORTAL_HOST,
+                tier_deadline(),
+                &mut HttpStage::Dns,
+                true,
+            )
+            .unwrap();
+        assert_eq!(addresses, vec![previous]);
+        assert!(matches!(source, AddressSource::PortalHistory(_)));
+        assert_eq!(blocked.calls(), (2, 0, 0));
+        assert_eq!(blocked.unbound_calls(), 2);
+        assert!(matches!(
+            restarted.resolve_host(
+                &blocked,
+                "ehall.csust.edu.cn",
+                tier_deadline(),
+                &mut HttpStage::Dns,
+                false
+            ),
+            Err(TransportError::Dns(_))
+        ));
+
+        let recovered = FakeDns::new(Err("Wi-Fi DNS failed".into()), None, Ok(vec![]))
+            .with_udp_unbound(Ok(vec![fresh]));
+        let (addresses, source) = restarted
+            .resolve_host(
+                &recovered,
+                PORTAL_HOST,
+                tier_deadline(),
+                &mut HttpStage::Dns,
+                true,
+            )
+            .unwrap();
+        assert_eq!(addresses, vec![fresh]);
+        assert_eq!(source, AddressSource::Dns);
+        assert_eq!(recovered.unbound_calls(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn historical_portal_connection_tries_next_address_after_tls_failure() {
+        let addresses = [
+            Ipv4Addr::new(192, 168, 7, 221),
+            Ipv4Addr::new(192, 168, 7, 222),
+        ];
+        let deadline = tier_deadline();
+        let mut tried = Vec::new();
+        let used = try_portal_addresses(&addresses, deadline, |addr, attempt_deadline| {
+            tried.push(addr);
+            if addr == addresses[0] {
+                assert!(attempt_deadline < deadline);
+                Err(TransportError::Tls("certificate name mismatch".into()))
+            } else {
+                Ok(addr)
+            }
+        });
+        assert_eq!(tried, addresses);
+        assert_eq!(used, Some(addresses[1]));
     }
 }

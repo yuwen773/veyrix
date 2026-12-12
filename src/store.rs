@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use zeroize::Zeroize;
 
 use crate::json_out::{CliError, EffectiveConfigSummary, ErrorCode};
+use crate::net::is_usable_resolved_ipv4;
 use crate::policy::{LegacyGuardState, LegacyHandoff, PersistedGuardState, PolicySettings};
 use crate::portal::{Credentials, PORTAL_ORIGIN, is_supported_portal_origin};
 use crate::probe::ConnectivityKind;
@@ -43,6 +45,104 @@ pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Veyrix";
 /// 过渡版 AutoNetGuard 数据目录（用于安全状态保守迁移，绝不写入或删除旧目录）。
 pub const LEGACY_AUTONETGUARD_DATA_DIR: &str = r"C:\ProgramData\AutoNetGuard";
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PORTAL_ADDRESS_MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::days(7);
+const PORTAL_ADDRESS_REFRESH: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+const MAX_PORTAL_ADDRESSES: usize = 3;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PortalNetwork {
+    interface_id: String,
+    wifi_profile: String,
+    dns_servers: Vec<Ipv4Addr>,
+}
+
+impl PortalNetwork {
+    pub(crate) fn new(cfg: &Config, dns_servers: &[Ipv4Addr]) -> Self {
+        let mut dns_servers = dns_servers.to_vec();
+        dns_servers.sort_unstable();
+        dns_servers.dedup();
+        Self {
+            interface_id: cfg.interface_id.to_ascii_lowercase(),
+            wifi_profile: cfg.wifi_profile.clone(),
+            dns_servers,
+        }
+    }
+
+    pub(crate) fn matches(&self, current: &Self) -> bool {
+        self.interface_id == current.interface_id
+            && self.wifi_profile == current.wifi_profile
+            && (current.dns_servers.is_empty() || self.dns_servers == current.dns_servers)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PortalAddressHistory {
+    pub(crate) network: PortalNetwork,
+    addresses: Vec<VerifiedPortalAddress>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VerifiedPortalAddress {
+    ip: Ipv4Addr,
+    verified_at: DateTime<Utc>,
+}
+
+impl VerifiedPortalAddress {
+    fn is_current(&self, now: DateTime<Utc>) -> bool {
+        is_usable_resolved_ipv4(self.ip)
+            && now >= self.verified_at
+            && now - self.verified_at < PORTAL_ADDRESS_MAX_AGE
+    }
+}
+
+impl PortalAddressHistory {
+    pub(crate) fn empty(network: PortalNetwork) -> Self {
+        Self {
+            network,
+            addresses: Vec::new(),
+        }
+    }
+
+    pub(crate) fn candidates(&self, now: DateTime<Utc>) -> Vec<Ipv4Addr> {
+        self.addresses
+            .iter()
+            .filter(|entry| entry.is_current(now))
+            .take(MAX_PORTAL_ADDRESSES)
+            .map(|entry| entry.ip)
+            .collect()
+    }
+
+    pub(crate) fn remember(&mut self, ip: Ipv4Addr, now: DateTime<Utc>) -> bool {
+        if !is_usable_resolved_ipv4(ip) {
+            return false;
+        }
+        self.addresses.retain(|entry| entry.is_current(now));
+        if self
+            .addresses
+            .first()
+            .is_some_and(|entry| entry.ip == ip && now - entry.verified_at < PORTAL_ADDRESS_REFRESH)
+        {
+            return false;
+        }
+        self.addresses.retain(|entry| entry.ip != ip);
+        self.addresses.insert(
+            0,
+            VerifiedPortalAddress {
+                ip,
+                verified_at: now,
+            },
+        );
+        self.addresses.truncate(MAX_PORTAL_ADDRESSES);
+        true
+    }
+
+    pub(crate) fn revalidate(&mut self, ip: Ipv4Addr, now: DateTime<Utc>) -> bool {
+        self.addresses
+            .iter()
+            .any(|entry| entry.ip == ip && entry.is_current(now))
+            && self.remember(ip, now)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconnectRequest {
@@ -410,6 +510,27 @@ impl Store {
         let text = toml::to_string_pretty(cfg)?;
         self.verify_file(&self.config_path(), false)?;
         atomic_write(&self.config_path(), text.as_bytes())
+    }
+
+    pub(crate) fn load_portal_addresses(&self, network: PortalNetwork) -> PortalAddressHistory {
+        let path = self.private_dir().join("portal-addresses.json");
+        let stored = (|| {
+            self.verify_file(&path, false).ok()?;
+            if fs::metadata(&path).ok()?.len() > 4096 {
+                return None;
+            }
+            serde_json::from_slice::<PortalAddressHistory>(&fs::read(path).ok()?).ok()
+        })();
+        match stored {
+            Some(history) if history.network.matches(&network) => history,
+            _ => PortalAddressHistory::empty(network),
+        }
+    }
+
+    pub(crate) fn save_portal_addresses(&self, history: &PortalAddressHistory) -> Result<()> {
+        let path = self.private_dir().join("portal-addresses.json");
+        self.verify_file(&path, false)?;
+        atomic_write(&path, &serde_json::to_vec(history)?)
     }
 
     pub fn save_credentials(&self, creds: &Credentials) -> Result<()> {
@@ -1518,6 +1639,103 @@ fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_addresses_are_bounded_fresh_and_scoped_to_the_campus_network() {
+        let root = isolated_dir("portal-addresses");
+        let store = Store::at(&root);
+        store.ensure_dirs().unwrap();
+        let network = || PortalNetwork {
+            interface_id: "test-interface".into(),
+            wifi_profile: "csust-bg".into(),
+            dns_servers: vec![Ipv4Addr::new(10, 255, 255, 25)],
+        };
+        let now = Utc::now();
+        let mut history = store.load_portal_addresses(network());
+        let ips = [10, 11, 12, 13].map(|index| Ipv4Addr::new(192, 168, 7, index));
+        for ip in ips {
+            assert!(history.remember(ip, now));
+        }
+        assert!(!history.remember(ips[3], now));
+        assert!(!history.remember(Ipv4Addr::new(198, 18, 0, 1), now));
+        store.save_portal_addresses(&history).unwrap();
+
+        let restored = Store::at(&root).load_portal_addresses(network());
+        assert_eq!(restored.candidates(now), vec![ips[3], ips[2], ips[1]]);
+        assert!(restored.candidates(now + PORTAL_ADDRESS_MAX_AGE).is_empty());
+        let without_dns = PortalNetwork {
+            dns_servers: vec![],
+            ..network()
+        };
+        assert_eq!(
+            store.load_portal_addresses(without_dns).candidates(now),
+            vec![ips[3], ips[2], ips[1]]
+        );
+        let different_dns = PortalNetwork {
+            dns_servers: vec![Ipv4Addr::new(10, 255, 255, 32)],
+            ..network()
+        };
+        assert!(
+            store
+                .load_portal_addresses(different_dns)
+                .candidates(now)
+                .is_empty()
+        );
+        assert!(
+            restored
+                .candidates(now - chrono::TimeDelta::seconds(1))
+                .is_empty()
+        );
+        let other_network = PortalNetwork {
+            wifi_profile: "other-campus".into(),
+            ..network()
+        };
+        assert!(
+            store
+                .load_portal_addresses(other_network)
+                .candidates(now)
+                .is_empty()
+        );
+        fs::write(
+            store.private_dir().join("portal-addresses.json"),
+            b"truncated",
+        )
+        .unwrap();
+        assert!(
+            store
+                .load_portal_addresses(network())
+                .candidates(now)
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn historical_portal_revalidation_renews_only_a_current_known_address() {
+        let network = PortalNetwork {
+            interface_id: "test-interface".into(),
+            wifi_profile: "csust-bg".into(),
+            dns_servers: vec![Ipv4Addr::new(10, 255, 255, 25)],
+        };
+        let mut history = PortalAddressHistory::empty(network);
+        let previous = Ipv4Addr::new(192, 168, 7, 221);
+        let unknown = Ipv4Addr::new(192, 168, 7, 222);
+        let learned_at = Utc::now();
+        let checked_at = learned_at + chrono::TimeDelta::days(6);
+        assert!(history.remember(previous, learned_at));
+        assert!(!history.revalidate(unknown, checked_at));
+        assert!(history.revalidate(previous, checked_at));
+        assert_eq!(
+            history.candidates(learned_at + PORTAL_ADDRESS_MAX_AGE),
+            vec![previous]
+        );
+        assert!(!history.revalidate(previous, checked_at + PORTAL_ADDRESS_MAX_AGE));
+        assert!(
+            history
+                .candidates(checked_at + PORTAL_ADDRESS_MAX_AGE)
+                .is_empty()
+        );
+    }
     use veyrix_proto::DesktopStatus;
 
     fn isolated_dir(tag: &str) -> PathBuf {
