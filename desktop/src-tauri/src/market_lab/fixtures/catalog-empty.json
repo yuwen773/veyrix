@@ -1,0 +1,5 @@
+{
+  "key_id": "market-lab",
+  "payload": "{\"schema\":1,\"sequence\":1,\"issued_at\":1800000000,\"expires_at\":1800003600,\"plugins\":[]}",
+  "signature": "8aefec877df1bbfdce03e32e4cdf707f76d0ee13f22b5a7387f699445124172856117a2a568d7f8e397b89c90d3c25194035b13e4bbc4ee2a72c4021cf72dd2c"
+}

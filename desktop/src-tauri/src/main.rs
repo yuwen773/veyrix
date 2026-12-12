@@ -2,6 +2,8 @@
 
 mod commands;
 mod elevation;
+#[cfg(feature = "market-lab")]
+mod market_lab;
 mod preferences;
 mod tray;
 mod updates;
@@ -245,9 +247,25 @@ fn run() -> tauri::Result<()> {
             preferences::set_tray_autostart,
             updates::desktop_version,
             updates::check_desktop_update,
-            updates::open_project_link
+            updates::open_project_link,
+            #[cfg(feature = "market-lab")]
+            market_lab::market_catalog,
+            #[cfg(feature = "market-lab")]
+            market_lab::market_installed,
+            #[cfg(feature = "market-lab")]
+            market_lab::market_apply,
+            #[cfg(feature = "market-lab")]
+            market_lab::traffic::traffic_summary,
+            #[cfg(feature = "market-lab")]
+            market_lab::traffic::traffic_hour,
+            #[cfg(feature = "market-lab")]
+            market_lab::traffic::traffic_change,
         ])
         .setup(move |app| {
+            if cfg!(feature = "market-lab") {
+                show_window_on_page(app.handle(), Some("market"))?;
+                return Ok(());
+            }
             if !cfg!(feature = "csp-spike") {
                 tray::install(app.handle())?;
             }

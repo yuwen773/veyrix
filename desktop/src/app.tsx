@@ -3,7 +3,8 @@ import { createRoot } from 'react-dom/client'
 import { listen } from '@tauri-apps/api/event'
 import {
   Activity, AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronDown, CircleAlert,
-  Copy, Download, FileText, Info, Minus, RefreshCw, Settings2, Shield, ShieldCheck, Wifi, X,
+  Compass, Copy, Download, FileText, Info, Minus, PackageCheck, Puzzle, RefreshCw, Settings2,
+  Shield, ShieldCheck, Wifi, X,
 } from 'lucide-react'
 import mark from '../../assets/brand/png/mark/logo-iris-64.png'
 import { About, useDesktopUpdate } from './About'
@@ -19,6 +20,7 @@ import { SmoothCollapse, StatusBanner, useActivePill } from './ui/motion'
 import {
   Button, Choice, Input, PasswordField, RadioGroup, SegmentedControl, Sidebar,
   SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
+  SidebarMenuSub, SidebarMenuSubButton, SidebarMenuSubItem,
   Spinner, Surface, Switch,
 } from './ui/primitives'
 import './ui/primitives/styles.css'
@@ -26,23 +28,35 @@ import './app.css'
 
 const Trend = lazy(() => import('./Trend'))
 const TrayPopover = lazy(() => import('./TrayPopover'))
-type Page = 'overview' | 'diagnose' | 'settings'
-const PAGE_ORDER: Record<Page, number> = { overview: 0, diagnose: 1, settings: 2 }
+const marketLab = import.meta.env.MODE === 'market-lab' || import.meta.env.MODE === 'traffic-lab'
+const PluginMarket = marketLab
+  ? lazy(() => import('./PluginMarket'))
+  : null
+const TrafficMonitor = marketLab
+  ? lazy(() => import('./TrafficMonitor'))
+  : null
+type Page = 'overview' | 'diagnose' | 'market' | 'installed' | 'traffic' | 'settings'
+const PAGE_ORDER: Record<Page, number> = { overview: 0, diagnose: 1, market: 2, installed: 3, traffic: 3, settings: 4 }
 
 function initialPageFromUrl(): Page {
   const param = new URLSearchParams(window.location.search).get('page')
+  if (marketLab && (param === 'market' || param === 'installed')) return param
   return param === 'diagnose' || param === 'settings' ? param : 'overview'
 }
 
 const PAGE_META: Record<Page, { title: string; subtitle: string }> = {
   overview: { title: '守护概览', subtitle: '查看校园网实时状态与最近恢复记录' },
   diagnose: { title: '连接诊断', subtitle: '检查校园 Wi-Fi、直连外网与门户状态，浏览活动日志' },
+  market: { title: '发现插件', subtitle: '浏览适用于 Veyrix 的官方插件' },
+  installed: { title: '已安装', subtitle: '打开和管理本机插件' },
+  traffic: { title: '流量监控', subtitle: '按小时查看应用收发和网卡用量' },
   settings: { title: '守护设置', subtitle: '管理校园网络目标、恢复策略与桌面外观' },
 }
 
 const NAV_ITEMS = [
   ['overview', Shield, '守护概览'],
   ['diagnose', Activity, '连接诊断'],
+  ...(marketLab ? [['plugins', Puzzle, '插件']] as const : []),
   ['settings', Settings2, '守护设置'],
 ] as const
 
@@ -96,6 +110,7 @@ function App() {
   const [profiles, setProfiles] = useState<WifiProfile[]>([])
   const [profileError, setProfileError] = useState(false)
   const [page, setPage] = useState<Page>(initialPageFromUrl)
+  const [pluginsOpen, setPluginsOpen] = useState(true)
   const [pageDir, setPageDir] = useState<1 | -1>(1)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [coreError, setCoreError] = useState(false)
@@ -127,6 +142,7 @@ function App() {
   const navigate = useCallback((next: Page) => {
     setConfigure(false)
     setAttention(false)
+    if (next === 'market' || next === 'installed' || next === 'traffic') setPluginsOpen(true)
     const current = pageRef.current
     if (current === next) return
     const dir: 1 | -1 = PAGE_ORDER[next] >= PAGE_ORDER[current] ? 1 : -1
@@ -227,14 +243,16 @@ function App() {
     if (initialized && status?.service_state === 'NotInstalled') setConfigure(true)
   }, [initialized, status?.service_state])
 
-  const setup = configure
+  const pluginPage = page === 'market' || page === 'installed' || page === 'traffic'
+  const setup = configure && !pluginPage
   const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
   const advice = signal.key === 'paused' ? pauseAdvice(snapshot?.paused_reason) : null
   const showAttention = attention && signal.key === 'paused' && !setup && page !== 'overview'
-  const activeNav = setup ? null : page
-  const navPill = useActivePill(activeNav)
-  const ambientKey = setup ? 'wizard' : page
+  const activeNav = setup ? null : page === 'traffic' ? 'installed' : page
+  const navPill = useActivePill(pluginPage ? (pluginsOpen ? null : 'plugins') : activeNav)
+  // 插件页暂与诊断页共用同一层光学焦散，等各自视觉定稿再拆。
+  const ambientKey = setup ? 'wizard' : pluginPage ? 'diagnose' : page
 
   // 切页立即回到顶部：沿用上页的滚动位置只会让人落在半截内容上。
   useLayoutEffect(() => {
@@ -312,6 +330,21 @@ function App() {
       )
     }
     if (p === 'diagnose') return <Diagnosis />
+    if ((p === 'market' || p === 'installed') && PluginMarket) {
+      return (
+        <Suspense fallback={<Spinner size="sm" />}>
+          <PluginMarket view={p} openMarket={() => navigate('market')}
+            openInstalled={() => navigate('installed')} openTraffic={() => navigate('traffic')} />
+        </Suspense>
+      )
+    }
+    if (p === 'traffic' && TrafficMonitor) {
+      return (
+        <Suspense fallback={<Spinner size="sm" />}>
+          <TrafficMonitor back={() => navigate('installed')} />
+        </Suspense>
+      )
+    }
     return (
       <>
         <Settings
@@ -352,11 +385,35 @@ function App() {
                 }}
               />
               <SidebarMenu className="sidebar-menu-list">
-                {NAV_ITEMS.map(([key, Icon, label]) => (
+                {NAV_ITEMS.map(([key, Icon, label]) => key === 'plugins' ? (
+                  <SidebarMenuItem key={key} className="plugin-nav-group" collapsible
+                    open={pluginsOpen} onOpenChange={setPluginsOpen}>
+                    <SidebarMenuButton data-nav-key={key} data-plugin-branch={pluginPage || undefined}>
+                      <Icon size={17} aria-hidden="true" />
+                      <span>{label}</span>
+                    </SidebarMenuButton>
+                    <SidebarMenuSub aria-label="插件">
+                      <SidebarMenuSubItem>
+                        <SidebarMenuSubButton data-nav-key="market" isActive={activeNav === 'market'}
+                          onClick={() => navigate('market')}>
+                          <Compass size={14} aria-hidden="true" />
+                          <span>发现</span>
+                        </SidebarMenuSubButton>
+                      </SidebarMenuSubItem>
+                      <SidebarMenuSubItem>
+                        <SidebarMenuSubButton data-nav-key="installed" isActive={activeNav === 'installed'}
+                          onClick={() => navigate('installed')}>
+                          <PackageCheck size={14} aria-hidden="true" />
+                          <span>已安装</span>
+                        </SidebarMenuSubButton>
+                      </SidebarMenuSubItem>
+                    </SidebarMenuSub>
+                  </SidebarMenuItem>
+                ) : (
                   <SidebarMenuItem key={key}>
                     <SidebarMenuButton
                       data-nav-key={key}
-                      isActive={!setup && page === key}
+                      isActive={activeNav === key}
                       onClick={() => navigate(key)}
                     >
                       <Icon size={17} aria-hidden="true" />
@@ -443,7 +500,7 @@ function App() {
               <StatusBanner message={notice?.message ?? ''} tone={notice?.tone} onDismiss={() => setNotice(null)} />
               <div className={`page-stage stage-${page}`}>
                 <AmbientLayers current={page} previous={prevAmbient} />
-                {(['overview', 'diagnose', 'settings'] as Page[]).map(p => {
+                {(['overview', 'diagnose', 'market', 'installed', 'traffic', 'settings'] as Page[]).map(p => {
                   if (!visited.has(p)) return null
                   const state = p === page ? 'enter' : p === leaving?.page ? 'exit' : 'hidden'
                   const dir = p === page ? pageDir : p === leaving?.page ? leaving.dir : 1

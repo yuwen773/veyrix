@@ -1,0 +1,83 @@
+.traffic-monitor, .traffic-hour, .traffic-columns { display: grid; gap: 14px }
+.traffic-columns { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); align-items: start }
+.traffic-toolbar, .traffic-toolbar-actions, .traffic-card-heading, .traffic-form, .traffic-totals {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.traffic-toolbar, .traffic-card-heading { justify-content: space-between }
+.traffic-monitor .traffic-card { padding: 15px; min-width: 0 }
+.traffic-monitor h2, .traffic-monitor h3 { font-size: 15px; margin: 0 }
+.traffic-monitor h3 { font-size: 14px }
+.traffic-card-heading span, .traffic-muted, .traffic-hour p { color: var(--muted); font-size: 12px }
+.traffic-hour p, .traffic-muted { margin: 5px 0 9px }
+.traffic-totals { gap: 16px 28px; margin: 11px 0 }
+.traffic-totals div { display: flex; align-items: center; gap: 7px; font-size: 13px }
+.traffic-totals strong { font-size: 18px }
+.traffic-days { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px }
+.traffic-toolbar [aria-pressed="true"], .traffic-days [aria-pressed="true"] {
+  background: var(--tint);
+  color: var(--accent-strong);
+}
+
+.traffic-timeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 6px;
+  padding: 2px;
+}
+.traffic-timeline button {
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  padding: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.traffic-timeline button[aria-pressed="true"] { background: var(--tint); border-color: var(--accent-strong) }
+.traffic-timeline button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 1px }
+.traffic-timeline button strong { font-size: 10.5px }
+.traffic-bar { height: 2px; background: var(--stroke); border-radius: 4px }
+.traffic-bar i { display: block; height: 100%; background: var(--accent-strong); border-radius: inherit }
+
+.traffic-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px }
+.traffic-table th, .traffic-table td { border-bottom: 1px solid var(--stroke); padding: 6px 3px }
+.traffic-table tr > :first-child { text-align: start }
+.traffic-table tr > :not(:first-child) { text-align: end; font-variant-numeric: tabular-nums }
+.traffic-table thead, .traffic-table small, .traffic-list small, .traffic-list time { color: var(--muted) }
+.traffic-table small, .traffic-list small { margin-inline-start: 6px; font-weight: 400 }
+
+.traffic-form { align-items: flex-end; margin: 8px 0 12px }
+.traffic-form label, .traffic-choice { display: grid; gap: 3px; color: var(--muted); font-size: 12px }
+.traffic-choice .lg-combobox { min-width: 125px; max-width: 100% }
+.traffic-form input[type="number"] {
+  max-width: 100%;
+  min-height: 30px;
+  padding: 3px 6px;
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+  background: var(--tint);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.traffic-form input[type="number"] { width: 86px }
+.traffic-list { list-style: none; padding: 0; margin: 4px 0 9px; font-size: 12px }
+.traffic-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--stroke);
+  padding: 4px 0;
+}
+.traffic-list li > span { min-width: 0 }
+.traffic-list li > button { flex: none; white-space: nowrap }
+.traffic-list li small { display: inline-block; white-space: nowrap }
+.traffic-clear { border-top: 1px solid var(--stroke); padding-top: 6px }
