@@ -271,6 +271,18 @@ export function App() {
     document.documentElement.dataset.theme = theme
   }, [theme])
 
+  function toggleTheme() {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    // 切换外观时给整页一次短暂的颜色过渡，而不是所有颜色瞬间翻面。
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setTheme(next)
+      return
+    }
+    document.documentElement.classList.add('theme-fade')
+    setTheme(next)
+    window.setTimeout(() => document.documentElement.classList.remove('theme-fade'), 320)
+  }
+
   const activeScenario = buildScenario(scenario, allowDisconnect)
   const activeCmd = COMMANDS[cmdTab]
   const lockupSrc =
@@ -329,7 +341,7 @@ export function App() {
               className="icon-glass-btn"
               aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
               icon={theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              onClick={toggleTheme}
             />
             <a className="btn-link-wrap nav-download" href={RELEASES_URL}>
               <Button
@@ -731,18 +743,20 @@ export function App() {
               />
               <div className="terminal">
                 <div className="terminal-bar">
-                  <span>{activeCmd.label}</span>
+                  <span key={cmdTab} className="terminal-swap">{activeCmd.label}</span>
                   <button
                     className="copy-btn"
                     type="button"
                     data-copied={copied ? 'true' : 'false'}
                     onClick={() => void handleCopy()}
                   >
-                    {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                    {copied ? '已复制' : '复制命令'}
+                    <span key={copied ? 'done' : 'idle'} className="copy-swap">
+                      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      {copied ? '已复制' : '复制命令'}
+                    </span>
                   </button>
                 </div>
-                <pre>
+                <pre key={cmdTab} className="terminal-swap">
                   <code>{activeCmd.text}</code>
                 </pre>
               </div>

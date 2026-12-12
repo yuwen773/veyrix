@@ -95,9 +95,9 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// 暂停自动恢复（后台服务继续运行）
+    /// 暂停自动守护（后台服务继续运行）
     Pause,
-    /// 恢复自动自愈
+    /// 恢复自动守护
     Resume,
     /// 解除安全认证暂停（如改完密码或核实网络后；状态文件损坏时拒绝自动解除）
     Unblock,
@@ -149,7 +149,7 @@ pub enum ConfigAction {
         /// 是否允许满足严格独立准入条件后的主动断线兜底（默认 false）
         #[arg(long)]
         allow_active_disconnect: Option<bool>,
-        /// 接通交流电且启用自动恢复时是否阻止系统自动休眠
+        /// 接通交流电且启用自动守护时是否阻止系统自动休眠
         #[arg(long)]
         keep_awake_on_ac: Option<bool>,
         /// 向礼让名单添加外部 Wi-Fi 配置名（可多次指定）
@@ -582,7 +582,7 @@ fn cmd_status(store: &Store, json: bool) -> Result<()> {
             println!("  外网直连：{net_text}");
             println!("  门户状态：{}", st.portal_state);
             println!(
-                "  自动恢复：{}",
+                "  自动守护：{}",
                 if st.enabled { "已开启" } else { "已暂停" }
             );
             if let Some(cfg_sum) = &st.effective_config {
@@ -1038,7 +1038,7 @@ fn cmd_config_show(store: &Store, json: bool) -> Result<()> {
     }
 
     println!("=== Veyrix 私有配置（磁盘真值，不含凭据）===");
-    println!("  自动恢复：{}", if data.enabled { "开启" } else { "暂停" });
+    println!("  自动守护：{}", if data.enabled { "开启" } else { "暂停" });
     println!(
         "  主 Wi-Fi：{}（网卡 {}）",
         data.wifi_profile, data.interface_id
@@ -1293,9 +1293,9 @@ fn cmd_set_enabled(store: &Store, enabled: bool) -> Result<()> {
     cfg.enabled = enabled;
     store.save_config(&cfg)?;
     let msg = if enabled {
-        "已开启自动恢复（后台服务将在 2 秒内生效）。"
+        "已开启自动守护（后台服务将在 2 秒内生效）。"
     } else {
-        "已暂停自动恢复（后台服务将在 2 秒内生效）。"
+        "已暂停自动守护（后台服务将在 2 秒内生效）。"
     };
     store.append_log("INFO", msg);
     println!("{msg}");

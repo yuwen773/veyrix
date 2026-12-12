@@ -34,6 +34,9 @@
 
   --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-press: 110ms;
+  --dur-micro: 170ms;
+  --dur-state: 250ms;
 
   --font-sans: "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
@@ -120,11 +123,11 @@ button {
   background: var(--accent-strong);
   color: #ffffff;
   font-weight: 600;
-  transition: top 160ms var(--ease-out);
+  transition: transform 160ms var(--ease-out);
 }
 
 .skip-link:focus {
-  top: 14px;
+  transform: translateY(134px);
 }
 
 .wrap {
@@ -239,7 +242,7 @@ button {
   font-weight: 560;
   color: var(--ink-2);
   white-space: nowrap;
-  transition: color 160ms var(--ease-out), background-color 160ms var(--ease-out);
+  transition: color var(--dur-micro) var(--ease-out), background-color var(--dur-micro) var(--ease-out);
 }
 
 .nav-links a:hover {
@@ -262,6 +265,12 @@ button {
   max-width: 1120px;
   margin: 10px auto 0;
   pointer-events: auto;
+  animation: mobile-in var(--dur-micro) var(--ease-out) both;
+}
+
+@keyframes mobile-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.995); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .mobile-glass.lg-glass {
@@ -288,6 +297,7 @@ button {
   padding: 0 10px;
   border-radius: 10px;
   font-weight: 560;
+  transition: background-color var(--dur-micro) var(--ease-out);
 }
 
 .mobile-glass a:hover {
@@ -618,7 +628,7 @@ button {
   grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
   gap: 20px;
   align-items: stretch;
-  animation: benchSwap 200ms var(--ease-out);
+  animation: benchSwap var(--dur-micro) var(--ease-out);
 }
 
 @keyframes benchSwap {
@@ -657,7 +667,7 @@ button {
   border-radius: 16px;
   background: light-dark(rgb(255 253 251 / 0.9), rgb(30 23 46 / 0.9));
   border: 1px solid light-dark(rgb(255 255 255 / 0.9), rgb(214 184 246 / 0.2));
-  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+  transition: border-color var(--dur-micro) var(--ease-out), background-color var(--dur-micro) var(--ease-out);
 }
 
 .trace-node:not(:last-child)::after {
@@ -932,7 +942,7 @@ button {
   font-size: 0.82rem;
   font-weight: 560;
   white-space: nowrap;
-  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+  transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
 }
 
 .copy-btn:hover {
@@ -953,6 +963,25 @@ button {
   line-height: 1.66;
   scrollbar-width: thin;
   scrollbar-color: rgb(232 225 247 / 0.28) transparent;
+}
+
+.terminal-swap { animation: terminal-in var(--dur-micro) var(--ease-out) both; }
+
+@keyframes terminal-in {
+  from { opacity: 0.35; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.copy-swap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  animation: icon-in var(--dur-micro) var(--ease-out) both;
+}
+
+@keyframes icon-in {
+  from { opacity: 0; transform: scale(0.85); }
+  to { opacity: 1; transform: scale(1); }
 }
 
 .copy-status {
@@ -998,10 +1027,22 @@ button {
   html {
     scroll-behavior: auto;
   }
-  .hero-frame,
-  .bench-grid {
-    animation: none;
+  *, *::before, *::after {
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
   }
+}
+
+/* 主题切换的短暂交叉：点击切换的 320ms 内给颜色类属性统一过渡。 */
+html.theme-fade *, html.theme-fade *::before, html.theme-fade *::after {
+  transition:
+    background-color 260ms ease,
+    color 260ms ease,
+    border-color 260ms ease,
+    fill 260ms ease,
+    stroke 260ms ease,
+    outline-color 260ms ease !important;
 }
 
 @media (max-width: 960px) {

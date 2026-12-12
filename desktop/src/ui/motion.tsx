@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react'
+import type { NoticeTone } from '../model'
 
 export function SmoothCollapse({ open, className = '', children }: {
   open: boolean
@@ -15,7 +16,7 @@ export function SmoothCollapse({ open, className = '', children }: {
   )
 }
 
-export type NoticeTone = 'good' | 'warning' | 'info'
+export type { NoticeTone }
 
 export function inferNoticeTone(message: string): NoticeTone {
   if (!message) return 'info'
@@ -24,8 +25,9 @@ export function inferNoticeTone(message: string): NoticeTone {
   return 'info'
 }
 
-export function StatusBanner({ message, onDismiss, action }: {
+export function StatusBanner({ message, tone, onDismiss, action }: {
   message: string
+  tone?: NoticeTone
   onDismiss?: () => void
   action?: ReactNode
 }) {
@@ -35,14 +37,16 @@ export function StatusBanner({ message, onDismiss, action }: {
   }, [message])
 
   const open = Boolean(message)
-  const tone = inferNoticeTone(rendered)
-  const Icon = tone === 'good' ? CheckCircle2 : tone === 'warning' ? AlertCircle : Info
+  const resolvedTone = tone ?? inferNoticeTone(rendered)
+  const Icon = resolvedTone === 'good' ? CheckCircle2 : resolvedTone === 'warning' ? AlertCircle : Info
 
   return (
     <SmoothCollapse open={open} className="notice-collapse">
-      <div className={`notice notice-${tone}`} role="status" aria-live="polite">
-        <Icon size={15} aria-hidden="true" className="notice-icon" />
-        <span className="notice-text">{rendered}</span>
+      <div className={`notice notice-${resolvedTone}`} role="status" aria-live="polite">
+        <span key={resolvedTone} className="notice-icon-swap" aria-hidden="true">
+          <Icon size={15} />
+        </span>
+        <span key={rendered} className="notice-text status-swap">{rendered}</span>
         {open && action}
         {onDismiss && open && (
           <button type="button" className="notice-close" aria-label="关闭提示" onClick={onDismiss}>
@@ -63,6 +67,7 @@ export function useActivePill(activeKey: string | null) {
     animate: false,
   })
   const hasPlaced = useRef(false)
+  const lastKey = useRef<string | null>(undefined)
 
   useLayoutEffect(() => {
     const container = containerRef.current
@@ -82,7 +87,11 @@ export function useActivePill(activeKey: string | null) {
       const targetRect = target.getBoundingClientRect()
       const top = Math.round((targetRect.top - containerRect.top) * 10) / 10
       const height = Math.round(targetRect.height * 10) / 10
-      const shouldAnimate = hasPlaced.current
+      // 只有导航项真的换了才播弹簧；窗口缩放、字体加载引起的位移直接跟手，
+      // 不让 pill 在缩放时拖着追、显得迟钝。
+      const keyChanged = lastKey.current !== activeKey
+      lastKey.current = activeKey
+      const shouldAnimate = hasPlaced.current && keyChanged
       hasPlaced.current = true
       setPill({ top, height, visible: true, animate: shouldAnimate })
     }

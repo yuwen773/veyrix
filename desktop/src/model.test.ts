@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { selectProfile, statusState, takePassword, toggleDate, type GuardSnapshot } from './model'
+import {
+  canReconnect, changeText, pauseAdvice, reconnectText, selectProfile, statusState, takePassword, toggleDate,
+  type GuardSnapshot, type GuardStatus,
+} from './model'
 
 const live: GuardSnapshot = {
   updated_at: '2026-12-07T10:00:00.000Z',
@@ -7,18 +10,74 @@ const live: GuardSnapshot = {
   portal_state: 'Online', paused_reason: null, last_recovery_seconds: null, last_recovery_at: null,
 }
 const now = Date.parse(live.updated_at)
+const running = (snapshot: GuardSnapshot): GuardStatus => ({ service_state: 'Running', snapshot })
 
 describe('guard status', () => {
   it('gives safety pause precedence and marks old status as unknown', () => {
-    expect(statusState({ service_state: 'Running', snapshot: live }, now).name).toBe('校园网在线')
-    expect(statusState({ service_state: 'Running', snapshot: { ...live, paused_reason: 'rejected' } }, now).name).toBe('需要处理')
-    expect(statusState({ service_state: 'Running', snapshot: live }, now + 50_000).name).toBe('等待状态更新')
+    expect(statusState(running(live), now).name).toBe('校园网在线')
+    expect(statusState(running({ ...live, paused_reason: 'rejected' }), now).name).toBe('需要处理')
+    expect(statusState(running(live), now + 50_000).name).toBe('等待状态更新')
+  })
+
+  it('tells a missing core apart from a status that is still on its way', () => {
+    expect(statusState(null, now).key).toBe('waiting')
+    expect(statusState(null, now, true).key).toBe('core_missing')
+    expect(statusState({ service_state: 'Stopped', snapshot: null }, now).key).toBe('service_down')
   })
 
   it('uses an eligible saved profile in preference to a private connected profile', () => {
     const privateProfile = { interface_id: 'a', interface_name: 'Wi-Fi', connected: true, name: 'Solo', all_users: false }
     const publicProfile = { ...privateProfile, connected: false, name: 'Campus', all_users: true }
     expect(selectProfile([privateProfile, publicProfile])).toBe(publicProfile)
+  })
+})
+
+describe('pause advice', () => {
+  it('asks for new credentials only when credentials are the likely cause', () => {
+    expect(pauseAdvice('凭据被拒绝：upstream echo TopSecretPwd!').primary).toBe('credentials')
+    expect(pauseAdvice('连续凭据提交结果均未确认且达到上限，已暂停认证').primary).toBe('credentials')
+    expect(pauseAdvice('本次断网的认证提交次数已达上限').primary).toBe('unblock')
+    expect(pauseAdvice('写入守卫状态失败，已安全暂停：磁盘已满').primary).toBe('unblock')
+    expect(pauseAdvice('守卫状态文件缺失或无法验证').primary).toBe('none')
+  })
+
+  it('explains the pause without echoing the raw reason', () => {
+    const advice = pauseAdvice('凭据被拒绝：upstream echo TopSecretPwd! 2023123456')
+    expect(advice.text).toBe('账号或密码被拒绝，已暂停自动认证。请修改账号密码后解除暂停。')
+    expect(advice.text).not.toContain('TopSecretPwd')
+    expect(pauseAdvice(null).primary).toBe('unblock')
+  })
+})
+
+describe('manual reconnect', () => {
+  it('is offered only when it can still do something', () => {
+    expect(canReconnect(running(live), now)).toBe(false)
+    expect(canReconnect(running({ ...live, direct_online: false }), now)).toBe(true)
+    expect(canReconnect(running({ ...live, paused_reason: '凭据被拒绝' }), now)).toBe(false)
+    expect(canReconnect({ service_state: 'Stopped', snapshot: null }, now)).toBe(false)
+    expect(canReconnect(null, now)).toBe(false)
+    expect(canReconnect(running(live), now + 50_000)).toBe(true)
+  })
+
+  it('says the same thing in the window and in the tray', () => {
+    expect(reconnectText('unavailable', running(live))).toBe('后台服务版本较旧，请升级 Veyrix 后再试')
+    expect(reconnectText('refused', running(live))).toBe('当前已连接校园网，无需重连')
+    expect(reconnectText('issued', running(live))).toBe('已请求连接目标校园 Wi-Fi')
+    expect(reconnectText('timed_out', running(live))).toBe('重连回执超时')
+  })
+})
+
+describe('change results', () => {
+  it('names what was changed instead of a generic done', () => {
+    expect(changeText({ type: 'set_enabled', enabled: false }, 'applied')).toBe('已暂停自动守护')
+    expect(changeText({ type: 'set_enabled', enabled: true }, 'applied')).toBe('已恢复自动守护')
+    expect(changeText({ type: 'update_settings', settings: {} }, 'applied')).toBe('设置已保存')
+    expect(changeText({ type: 'update_credentials', credentials: { username: 'u', password: 'p' }, unblock_after_save: true }, 'applied', true))
+      .toBe('账号密码已保存，认证暂停已解除')
+    expect(changeText({ type: 'update_credentials', credentials: { username: 'u', password: 'p' }, unblock_after_save: true }, 'applied'))
+      .toBe('账号密码已保存')
+    expect(changeText({ type: 'unblock' }, 'applied')).toBe('已解除认证暂停')
+    expect(changeText({ type: 'unblock' }, 'busy')).toBe('后台正在处理其他操作，请稍后重试')
   })
 })
 

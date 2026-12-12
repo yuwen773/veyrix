@@ -123,7 +123,7 @@
 | --- | --- | --- |
 | `--reclaim-other-profiles <bool>` | `true \| false` | 是否自动从其他未礼让 Wi-Fi 拉回主校园 Wi-Fi |
 | `--allow-active-disconnect <bool>` | `true \| false` | 是否允许满足严格独立准入条件后的主动断线兜底（默认 `false`） |
-| `--keep-awake-on-ac <bool>` | `true \| false` | 接通交流电且启用自动恢复时是否阻止系统自动休眠 |
+| `--keep-awake-on-ac <bool>` | `true \| false` | 接通交流电且启用自动守护时是否阻止系统自动休眠 |
 | `--add-ignore-profile <名称>` | `String`（可重复） | 向礼让名单添加外部 Wi-Fi 配置（去重，大小写不敏感） |
 | `--remove-ignore-profile <名称>` | `String`（可重复） | 从礼让名单移除指定名称 |
 | `--clear-ignore-profiles` | flag | 清空礼让名单（与 `--add-ignore-profile` 互斥） |

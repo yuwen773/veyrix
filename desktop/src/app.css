@@ -30,6 +30,7 @@
     --dur-micro: 170ms;
     --dur-state: 250ms;
     --dur-spring: 360ms;
+    --dur-exit: 180ms;
 
     --lg-corner-shape: squircle;
     color: var(--ink);
@@ -133,6 +134,7 @@
     gap: 2px;
     padding: 5px 7px 0 0;
     pointer-events: auto;
+    transition: padding var(--dur-micro) var(--ease-out);
   }
   .app-frame[data-maximized="true"] .window-controls {
     padding: 0;
@@ -150,7 +152,10 @@
     transition:
       background-color var(--dur-micro) var(--ease-out),
       color var(--dur-micro) var(--ease-out),
-      transform var(--dur-press) var(--ease-out);
+      transform var(--dur-press) var(--ease-out),
+      width var(--dur-micro) var(--ease-out),
+      height var(--dur-micro) var(--ease-out),
+      border-radius var(--dur-micro) var(--ease-out);
   }
   .app-frame[data-maximized="true"] .win-btn {
     width: 44px;
@@ -320,9 +325,15 @@
     display: grid;
     gap: 14px;
     min-width: 0;
-    animation: flow-in-down var(--dur-state) var(--ease-snappy) both;
   }
-  .page-flow[data-dir="-1"] { animation-name: flow-in-up }
+  /* 页面保活：进入播入场、离开播退场（与入场同方向反着走）、其余隐藏，
+     状态一变 animation-name 就切换，天然可打断、不会排队。 */
+  .page-flow[data-state="enter"] { animation: flow-in-down var(--dur-state) var(--ease-snappy) both; }
+  .page-flow[data-state="enter"][data-dir="-1"] { animation-name: flow-in-up; }
+  .page-flow[data-state="exit"] { animation: flow-out-down var(--dur-exit) var(--ease-out) both; }
+  .page-flow[data-state="exit"][data-dir="-1"] { animation-name: flow-out-up; }
+  .page-flow[data-state="hidden"] { display: none; }
+  .page-exit-pos { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
 
   .ambient-backdrop {
     position: absolute;
@@ -333,8 +344,9 @@
     z-index: 0;
     -webkit-mask-image: radial-gradient(ellipse 96% 96% at 50% 48%, #000 72%, transparent 100%);
     mask-image: radial-gradient(ellipse 96% 96% at 50% 48%, #000 72%, transparent 100%);
-    transition: opacity var(--dur-state) var(--ease-out);
   }
+  .ambient-enter { animation: fade-in 280ms var(--ease-out) both; }
+  .ambient-exit { animation: ambient-out 280ms var(--ease-out) both; }
   .ambient-light { position: absolute; inset: 0 }
 
   /* Overview preserves the user-approved radiant iris & warm-peach optical caustic stage */
@@ -421,7 +433,7 @@
   }
 
   /* Hero clear glass (preserved & calibrated) */
-  .page-flow .hero-card {
+  .page-flow .lg-glass.hero-card {
     --lg-glass-clear: light-dark(rgb(255 252 250 / 0.42), rgb(38 25 53 / 0.66));
     --lg-glass-bend: 4.4;
     --lg-rim-shine: 0.84;
@@ -495,7 +507,7 @@
   .notice-good { border-color: light-dark(#b7dfc9, #33624d); background: light-dark(#edf8f2, #223b31); color: var(--good) }
   .notice-warning { border-color: light-dark(#ebd1a8, #6b4929); background: light-dark(#fdf4e6, #43301d); color: var(--warning) }
   .notice-info { border-color: var(--stroke); background: var(--tint); color: var(--accent-strong) }
-  .notice-icon { flex: none }
+  .notice-icon-swap { display: inline-grid; place-items: center; flex: none; animation: icon-in 200ms var(--ease-snappy) both; }
   .notice-text { flex: 1; min-width: 0 }
   .notice-close {
     display: grid;
@@ -516,16 +528,19 @@
   .waiting-shell { display: grid; gap: 14px; animation: fade-in var(--dur-state) var(--ease-out) both }
   .waiting-head { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; padding: 8px 2px }
   .skeleton-card {
+    position: relative;
+    overflow: hidden;
     border-radius: 20px;
     border: 1px solid var(--stroke);
-    background: linear-gradient(
-      110deg,
-      light-dark(rgb(255 252 250 / 0.68), rgb(44 35 60 / 0.65)) 25%,
-      light-dark(rgb(242 232 252 / 0.85), rgb(64 49 88 / 0.72)) 50%,
-      light-dark(rgb(255 252 250 / 0.68), rgb(44 35 60 / 0.65)) 75%
-    );
-    background-size: 220% 100%;
-    animation: shimmer 1.6s ease-in-out infinite;
+    background: light-dark(rgb(243 238 248 / 0.85), rgb(52 42 74 / 0.85));
+  }
+  .skeleton-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 32%, light-dark(rgb(255 255 255 / 0.55), rgb(255 255 255 / 0.13)) 50%, transparent 68%);
+    transform: translateX(-130%);
+    animation: sheen 1.6s ease-in-out infinite;
   }
   .skeleton-hero { height: 122px }
   .skeleton-body { height: 210px }
@@ -642,7 +657,7 @@
   .flex-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
   .diagnostic-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
 
-  .page-flow .diagnostic-card {
+  .page-flow .lg-glass.diagnostic-card {
     --lg-glass-bend: 3.8;
     --lg-rim-shine: 0.74;
     border-radius: 18px;
@@ -651,9 +666,8 @@
     display: flex;
     flex-direction: column;
     overflow-wrap: anywhere;
-    transition: transform var(--dur-micro) var(--ease-snappy), border-color var(--dur-state) var(--ease-out);
+    transition: border-color var(--dur-state) var(--ease-out);
   }
-  .page-flow .diagnostic-card:hover { transform: translateY(-1.5px) }
   .diagnostic-card h2 { margin-top: 12px; font-size: 14px }
 
   .diag-top { display: flex; align-items: center; justify-content: space-between; gap: 8px }
@@ -950,7 +964,7 @@
   .status-swap { display: inline-block; animation: fade-lift 220ms var(--ease-snappy) both }
   .symbol-pop { display: inline-grid; place-items: center; animation: symbol-pop var(--dur-spring) var(--ease-spring) both }
   .chip-enter { animation: chip-pop var(--dur-micro) var(--ease-spring) both }
-  .spin-icon { animation: spin 0.85s linear infinite }
+  .spin-icon { animation: spin 0.8s linear infinite }
 
   /* Reduced transparency & refraction mode: crisp opaque fallback */
   [data-glisse-refraction="off"] .sidebar-backdrop,
@@ -1099,6 +1113,8 @@
       transform var(--dur-press) var(--ease-out);
   }
   .tray-menu-item > svg { color: var(--accent); flex: none }
+  .tray-menu-item > .symbol-pop { flex: none }
+  .tray-menu-item > .symbol-pop > svg { color: var(--accent) }
   .tray-menu-item > span { flex: 1; min-width: 0 }
   .tray-menu-item > small { font-size: 10.5px; color: var(--muted); opacity: 0.82; flex: none }
   .tray-menu-item:hover:not(:disabled) {
@@ -1133,6 +1149,22 @@
 @keyframes flow-in-up {
   from { opacity: 0; transform: translate3d(0, -8px, 0) }
   to { opacity: 1; transform: translate3d(0, 0, 0) }
+}
+@keyframes flow-out-down {
+  from { opacity: 1; transform: translate3d(0, 0, 0) }
+  to { opacity: 0; transform: translate3d(0, -6px, 0) }
+}
+@keyframes flow-out-up {
+  from { opacity: 1; transform: translate3d(0, 0, 0) }
+  to { opacity: 0; transform: translate3d(0, 6px, 0) }
+}
+@keyframes ambient-out {
+  from { opacity: 1 }
+  to { opacity: 0 }
+}
+@keyframes icon-in {
+  from { opacity: 0; transform: scale(0.7) }
+  to { opacity: 1; transform: scale(1) }
 }
 @keyframes heading-in {
   from { opacity: 0; transform: translate3d(0, 5px, 0) }
@@ -1174,9 +1206,8 @@
   0%, 100% { opacity: 1 }
   50% { opacity: 0.52 }
 }
-@keyframes shimmer {
-  0% { background-position: 100% 0 }
-  100% { background-position: -100% 0 }
+@keyframes sheen {
+  to { transform: translateX(130%) }
 }
 @keyframes spin {
   to { transform: rotate(360deg) }
@@ -1312,7 +1343,7 @@
 
 /* Tactile glass controls & dropdowns */
 .field > :is(.lg-input, .lg-combobox) { width: 100%; min-width: 0; max-width: 440px; font-weight: 400 }
-.field .password-field:focus-within { outline: 2px solid var(--accent); outline-offset: 1px }
+.field :is(.password-field, .lg-input):focus-within { outline: 2px solid var(--accent); outline-offset: 1px }
 .lg-combobox-card .lg-menu-surface {
   --lg-glass: light-dark(rgb(253 249 255 / 0.84), rgb(44 33 60 / 0.88));
   --lg-blur: 20px;
@@ -1356,6 +1387,33 @@
 [data-glisse-refraction="off"] .field { --lg-field-glass: var(--panel); --lg-field-glass-active: var(--panel) }
 [data-glisse-refraction="off"] :is(.lg-glass, .lg-switch-thumb) { backdrop-filter: none; -webkit-backdrop-filter: none }
 [data-glisse-refraction="off"] .lg-drawn { display: none }
+
+/* One motion language for glisse controls: colors follow the project tokens;
+   JS-physics parts (switch thumb, segmented lens) keep their own springs. */
+:root, :root[data-theme="dark"] { --lg-ease: var(--ease-out) }
+.lg-button {
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out);
+}
+.lg-menu-plate { transition: transform 100ms var(--ease-snappy), opacity 80ms ease-out }
+.lg-combobox-toggle > svg { transition: transform var(--dur-state) var(--ease-snappy) }
+.lg-radio input, .lg-checkbox {
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    scale var(--dur-micro) var(--ease-snappy);
+}
+
+/* 主题切换的短暂交叉：只在这 320ms 里给颜色类属性加统一过渡（见 fadeThemeChange）。 */
+html.theme-fade *, html.theme-fade *::before, html.theme-fade *::after {
+  transition:
+    background-color 260ms ease,
+    color 260ms ease,
+    border-color 260ms ease,
+    fill 260ms ease,
+    stroke 260ms ease,
+    outline-color 260ms ease !important;
+}
 
 @layer accessibility {
   :where(button, input, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }

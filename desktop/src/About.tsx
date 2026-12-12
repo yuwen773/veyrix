@@ -112,7 +112,7 @@ export function About({ update, openLink }: { update: ReturnType<typeof useDeskt
       </div>
       <div className="setting-row about-row">
         <div role="status">
-          <strong>{message}</strong>
+          <strong key={message} className="status-swap">{message}</strong>
           {checkedAt && <small>上次成功检查 {new Date(checkedAt).toLocaleString('zh-CN')}</small>}
         </div>
         <div className="about-actions">

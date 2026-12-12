@@ -90,19 +90,112 @@ export function selectProfile(profiles: WifiProfile[]): WifiProfile | undefined 
     ?? profiles.find(profile => profile.all_users)
 }
 
-export function statusState(status: GuardStatus | null, now = Date.now()) {
-  const snapshot = status?.snapshot
-  if (!status) return { name: '等待状态更新', tone: 'neutral', text: '守护状态暂不可用。' }
-  if (status.service_state === 'NotInstalled') return { name: '尚未启用', tone: 'neutral', text: '配置校园 Wi-Fi 后即可启用守护。' }
-  if (status.service_state !== 'Running') return { name: '服务未运行', tone: 'warning', text: '运行连接诊断以查看后台服务状态。' }
-  const updated = snapshot ? Date.parse(snapshot.updated_at) : NaN
-  if (!snapshot || !Number.isFinite(updated) || Math.abs(now - updated) > 45_000) {
-    return { name: '等待状态更新', tone: 'neutral', text: '正在等待后台服务报告当前连接。' }
+export type NoticeTone = 'good' | 'warning' | 'info'
+export type Notice = { message: string; tone: NoticeTone }
+
+const STATUS_STALE_MS = 45_000
+
+function isFresh(status: GuardStatus, now: number) {
+  const updated = status.snapshot ? Date.parse(status.snapshot.updated_at) : NaN
+  return Number.isFinite(updated) && Math.abs(now - updated) <= STATUS_STALE_MS
+}
+
+/** 手动重连只在确实可能有用时提供：服务在运行、认证未暂停、且当前不在线。 */
+export function canReconnect(status: GuardStatus | null, now = Date.now()): boolean {
+  if (status?.service_state !== 'Running' || !status.snapshot) return false
+  if (status.snapshot.paused_reason) return false
+  return !isFresh(status, now) || !status.snapshot.direct_online
+}
+
+export type PauseAdvice = {
+  text: string
+  /** 此刻最该按的那一个动作；none 表示系统无法替用户解决，只说明原因。 */
+  primary: 'credentials' | 'unblock' | 'none'
+}
+
+/**
+ * 把后台的暂停原因翻译成用户能照做的说明。只按关键词归类，不回显原因原文：
+ * 原文里可能带着门户回声的内容。
+ */
+export function pauseAdvice(reason: string | null | undefined): PauseAdvice {
+  const value = reason ?? ''
+  if (/写入|持久化/.test(value)) {
+    return { text: 'Veyrix 无法保存守护状态，已暂停自动认证。请检查磁盘空间和目录权限后解除暂停。', primary: 'unblock' }
   }
-  if (snapshot.paused_reason) return { name: '需要处理', tone: 'warning', text: '认证已安全暂停，请核对账号和密码后解除暂停。' }
-  if (!snapshot.enabled) return { name: '守护已暂停', tone: 'neutral', text: '服务仍在运行，可以随时恢复自动守护。' }
-  if (snapshot.direct_online) return { name: '校园网在线', tone: 'good', text: '目标校园 Wi-Fi 已通过联网检查。' }
-  return { name: '正在守护', tone: 'accent', text: '后台服务正在检查目标校园 Wi-Fi 与联网状态。' }
+  if (/缺失|损坏|不可读|无法验证/.test(value)) {
+    return { text: '守护状态文件缺失或无法验证，已暂停自动认证。请恢复可信备份或重新安装 Veyrix。', primary: 'none' }
+  }
+  if (/未确认|结果未知/.test(value)) {
+    return { text: '多次认证结果未确认，已暂停自动认证。请核对账号密码后解除暂停。', primary: 'credentials' }
+  }
+  if (/凭据|密码|账号/.test(value)) {
+    return { text: '账号或密码被拒绝，已暂停自动认证。请修改账号密码后解除暂停。', primary: 'credentials' }
+  }
+  if (/VLAN|MAC|绑定/.test(value)) {
+    return { text: '门户拒绝了当前设备或 VLAN 绑定，已暂停自动认证。请在校园网管理页面核实绑定后解除暂停。', primary: 'unblock' }
+  }
+  if (/人工验证|验证码/.test(value)) {
+    return { text: '门户要求人工验证，已暂停自动认证。请在浏览器中完成验证后解除暂停。', primary: 'unblock' }
+  }
+  if (/协议|TLS/.test(value)) {
+    return { text: '门户协议或配置发生变化，已暂停自动认证。请升级 Veyrix 后解除暂停。', primary: 'unblock' }
+  }
+  if (/旧版冲突/.test(value)) {
+    return { text: '检测到旧版守护服务冲突，已暂停自动认证。请关闭旧版守护后解除暂停。', primary: 'unblock' }
+  }
+  if (/旧版|回退/.test(value)) {
+    return { text: '检测到旧版或回退的守护记录，已暂停自动认证。请核验网络和账号状态后解除暂停。', primary: 'unblock' }
+  }
+  if (/暂时异常/.test(value)) {
+    return { text: '门户暂时异常，已暂停自动认证。请稍后解除暂停，Veyrix 会重新尝试。', primary: 'unblock' }
+  }
+  return { text: '自动认证已暂停。确认网络和账号状态后解除暂停，Veyrix 会重新尝试。', primary: 'unblock' }
+}
+
+export function statusState(status: GuardStatus | null, now = Date.now(), coreError = false) {
+  const snapshot = status?.snapshot
+  if (!status) {
+    return coreError
+      ? { key: 'core_missing', name: '无法连接核心组件', tone: 'warning', text: 'Veyrix 核心组件不可用，请重新安装 Veyrix。' }
+      : { key: 'waiting', name: '等待状态更新', tone: 'neutral', text: '守护状态暂不可用。' }
+  }
+  if (status.service_state === 'NotInstalled') {
+    return { key: 'not_installed', name: '尚未启用', tone: 'neutral', text: '配置校园 Wi-Fi 后即可启用守护。' }
+  }
+  if (status.service_state !== 'Running') {
+    return { key: 'service_down', name: '服务未运行', tone: 'warning', text: '后台服务未运行，重新配置守护后即可恢复。' }
+  }
+  if (!snapshot || !isFresh(status, now)) {
+    return { key: 'waiting', name: '等待状态更新', tone: 'neutral', text: '正在等待后台服务报告当前连接。' }
+  }
+  if (snapshot.paused_reason) {
+    return { key: 'paused', name: '需要处理', tone: 'warning', text: pauseAdvice(snapshot.paused_reason).text }
+  }
+  if (!snapshot.enabled) {
+    return { key: 'guard_paused', name: '守护已暂停', tone: 'neutral', text: '自动守护已暂停，后台服务仍在运行，可随时恢复。' }
+  }
+  if (snapshot.direct_online) {
+    return { key: 'online', name: '校园网在线', tone: 'good', text: '目标校园 Wi-Fi 已通过联网检查。' }
+  }
+  return { key: 'guarding', name: '正在守护', tone: 'accent', text: '后台服务正在检查目标校园 Wi-Fi 与联网状态。' }
+}
+
+export function reconnectText(code: string, status: GuardStatus | null): string {
+  if (code === 'issued') return resultText.issued
+  if (code === 'unavailable' && status?.service_state === 'Running') return '后台服务版本较旧，请升级 Veyrix 后再试'
+  if (code === 'refused' && status?.snapshot?.direct_online) return '当前已连接校园网，无需重连'
+  return resultText[code] ?? '重连暂不可用'
+}
+
+export function changeText(change: GuardChange, result: string, wasPaused = false): string {
+  if (result !== 'applied') return resultText[result] ?? '操作结果暂不可用'
+  switch (change.type) {
+    case 'set_enabled': return change.enabled ? '已恢复自动守护' : '已暂停自动守护'
+    case 'update_settings': return '设置已保存'
+    case 'update_credentials': return wasPaused ? '账号密码已保存，认证暂停已解除' : '账号密码已保存'
+    case 'unblock': return '已解除认证暂停'
+    case 'enable_guard': return '守护已启用'
+  }
 }
 
 export const resultText: Record<string, string> = {

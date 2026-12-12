@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { listen } from '@tauri-apps/api/event'
 import {
@@ -10,13 +10,14 @@ import { About, useDesktopUpdate } from './About'
 import { api, type ProjectLink } from './api'
 import { buildActivityEvents, type ActivityEvent } from './logs'
 import {
-  episodeLabels, phases, resultText, selectProfile, statusState, takePassword, toggleDate,
-  type Cursor, type Day, type Episode, type GuardChange, type GuardStatus, type PortalDiagnosis,
+  canReconnect, changeText, episodeLabels, pauseAdvice, phases, reconnectText, resultText, selectProfile,
+  statusState, takePassword, toggleDate,
+  type Cursor, type Day, type Episode, type GuardChange, type GuardStatus, type Notice, type PortalDiagnosis,
   type Range, type Step, type WifiProfile,
 } from './model'
-import { inferNoticeTone, SmoothCollapse, StatusBanner, useActivePill } from './ui/motion'
+import { SmoothCollapse, StatusBanner, useActivePill } from './ui/motion'
 import {
-  Button, Checkbox, Choice, Input, PasswordField, RadioGroup, SegmentedControl, Sidebar,
+  Button, Choice, Input, PasswordField, RadioGroup, SegmentedControl, Sidebar,
   SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
   Spinner, Surface, Switch,
 } from './ui/primitives'
@@ -62,6 +63,33 @@ function prefersReducedTransparency() {
   return saved === null ? matchMedia('(prefers-reduced-transparency: reduce)').matches : saved === 'true'
 }
 
+/** 换主题时给整窗来一次短暂的颜色过渡，而不是所有颜色瞬间翻面；减少动态效果时直接换。 */
+function fadeThemeChange(mutate: () => void) {
+  const root = document.documentElement
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    mutate()
+    return
+  }
+  root.classList.add('theme-fade')
+  mutate()
+  window.setTimeout(() => root.classList.remove('theme-fade'), 320)
+}
+
+function AmbientLayers({ current, previous }: { current: string; previous: string | null }) {
+  return (
+    <>
+      {previous && (
+        <div key={`prev-${previous}`} className={`ambient-backdrop ambient-${previous} ambient-exit`} data-glisse-backdrop aria-hidden="true">
+          <div className="ambient-light" />
+        </div>
+      )}
+      <div key={current} className={`ambient-backdrop ambient-${current} ambient-enter`} data-glisse-backdrop aria-hidden="true">
+        <div className="ambient-light" />
+      </div>
+    </>
+  )
+}
+
 function App() {
   const update = useDesktopUpdate()
   const [status, setStatus] = useState<GuardStatus | null>(null)
@@ -69,7 +97,10 @@ function App() {
   const [profileError, setProfileError] = useState(false)
   const [page, setPage] = useState<Page>(initialPageFromUrl)
   const [pageDir, setPageDir] = useState<1 | -1>(1)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<Notice | null>(null)
+  const [coreError, setCoreError] = useState(false)
+  const [attention, setAttention] = useState(false)
+  const [credentialRequest, setCredentialRequest] = useState(0)
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('')
   const [initialized, setInitialized] = useState(false)
@@ -77,21 +108,40 @@ function App() {
   const [refreshing, setRefreshing] = useState(false)
   const [configure, setConfigure] = useState(false)
   const [maximized, setMaximized] = useState(false)
+  const [leaving, setLeaving] = useState<{ page: Page; dir: 1 | -1; id: number } | null>(null)
+  const [prevAmbient, setPrevAmbient] = useState<string | null>(null)
+  const [visited, setVisited] = useState<Set<Page>>(() => new Set([initialPageFromUrl()]))
+  const pageRef = useRef(page)
+  const mainPanelRef = useRef<HTMLElement>(null)
+  const leaveTimer = useRef<number | null>(null)
+  const leaveId = useRef(0)
+  const ambientTimer = useRef<number | null>(null)
+  const lastAmbient = useRef<string>('overview')
 
   function openProjectLink(link: ProjectLink) {
-    void api.openProjectLink(link).catch(() => setNotice('无法打开默认浏览器'))
+    void api.openProjectLink(link).catch(() => setNotice({ message: '无法打开默认浏览器', tone: 'warning' }))
   }
 
+  // 导航时旧页面留场 180ms 与新页面交叉淡出/淡入，方向跟导航次序一致；
+  // 动画可打断：连点时新的 leaving 直接顶掉旧的，不会排队也不会卡住。
   const navigate = useCallback((next: Page) => {
     setConfigure(false)
-    setPage(current => {
-      if (current !== next) setPageDir(PAGE_ORDER[next] >= PAGE_ORDER[current] ? 1 : -1)
-      return next
-    })
+    setAttention(false)
+    const current = pageRef.current
+    if (current === next) return
+    const dir: 1 | -1 = PAGE_ORDER[next] >= PAGE_ORDER[current] ? 1 : -1
+    setPageDir(dir)
+    leaveId.current += 1
+    setLeaving({ page: current, dir, id: leaveId.current })
+    if (leaveTimer.current) clearTimeout(leaveTimer.current)
+    leaveTimer.current = window.setTimeout(() => setLeaving(null), 190)
+    pageRef.current = next
+    setVisited(prev => (prev.has(next) ? prev : new Set(prev).add(next)))
+    setPage(next)
   }, [])
 
   const refresh = useCallback(async () => {
-    try { setStatus(await api.status()) } catch { setStatus(null) }
+    try { setStatus(await api.status()); setCoreError(false) } catch { setStatus(null); setCoreError(true) }
   }, [])
 
   const loadProfiles = useCallback(async () => {
@@ -115,7 +165,8 @@ function App() {
   }, [refresh, loadProfiles])
 
   useEffect(() => {
-    const attention = listen('guard-attention', () => { navigate('overview') })
+    // 用户点了系统通知才进来：只提醒，不把人从正在填的表单里拽走。
+    const attention = listen('guard-attention', () => { setAttention(true); void refresh() })
     const navEvent = listen<string>('navigate-page', event => {
       const target = event.payload
       if (target === 'overview' || target === 'diagnose' || target === 'settings') navigate(target)
@@ -129,21 +180,24 @@ function App() {
       void navEvent.then(stop => stop()).catch(() => undefined)
       void maxEvent.then(stop => stop()).catch(() => undefined)
     }
-  }, [navigate])
+  }, [navigate, refresh])
 
   useEffect(() => {
-    if (!notice || inferNoticeTone(notice) !== 'good') return
-    const timer = window.setTimeout(() => setNotice(''), 4200)
+    if (!notice || notice.tone !== 'good') return
+    const timer = window.setTimeout(() => setNotice(null), 4200)
     return () => clearTimeout(timer)
   }, [notice])
 
   async function operate(change: GuardChange): Promise<string> {
     setBusy(true)
-    setNotice('')
+    setNotice(null)
     setPhase('')
+    const wasPaused = Boolean(status?.snapshot?.paused_reason)
     try {
       const result = await api.change(change)
-      setNotice(resultText[result] ?? '操作结果暂不可用')
+      if (change.type !== 'enable_guard') {
+        setNotice({ message: changeText(change, result, wasPaused), tone: result === 'applied' ? 'good' : 'warning' })
+      }
       if (change.type === 'enable_guard' && result === 'applied' && localStorage.getItem('veyrix-autostart-set') === null) {
         try {
           await api.setAutostart(true)
@@ -153,24 +207,19 @@ function App() {
       await refresh()
       return result
     } catch {
-      setNotice('无法确认操作结果，请检查服务状态')
+      if (change.type !== 'enable_guard') setNotice({ message: '无法确认操作结果，请检查服务状态', tone: 'warning' })
       return 'needs_administrator_review'
     } finally { setBusy(false) }
   }
 
   async function reconnect() {
     setBusy(true)
+    setNotice(null)
     try {
       const result = await api.reconnect()
-      if (result === 'unavailable' && status?.service_state === 'Running') {
-        setNotice('当前后台服务未开启重连通道，请确认后台服务已升级至 v0.4')
-      } else if (result === 'refused' && status?.snapshot?.direct_online) {
-        setNotice('当前已连接到目标校园网，无需重连')
-      } else {
-        setNotice(resultText[result] ?? '重连结果暂不可用')
-      }
+      setNotice({ message: reconnectText(result, status), tone: result === 'issued' ? 'good' : 'warning' })
     }
-    catch { setNotice('重连接口暂不可用') }
+    catch { setNotice({ message: '重连接口暂不可用', tone: 'warning' }) }
     finally { setBusy(false); void refresh() }
   }
 
@@ -179,10 +228,104 @@ function App() {
   }, [initialized, status?.service_state])
 
   const setup = configure
-  const signal = statusState(status)
+  const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
+  const advice = signal.key === 'paused' ? pauseAdvice(snapshot?.paused_reason) : null
+  const showAttention = attention && signal.key === 'paused' && !setup && page !== 'overview'
   const activeNav = setup ? null : page
   const navPill = useActivePill(activeNav)
+  const ambientKey = setup ? 'wizard' : page
+
+  // 切页立即回到顶部：沿用上页的滚动位置只会让人落在半截内容上。
+  useLayoutEffect(() => {
+    if (mainPanelRef.current) mainPanelRef.current.scrollTop = 0
+  }, [page, setup])
+
+  // 环境背景跟页面一起交叉：旧背景留场淡出，避免光晕硬切。
+  useEffect(() => {
+    if (lastAmbient.current === ambientKey) return
+    const previous = lastAmbient.current
+    lastAmbient.current = ambientKey
+    setPrevAmbient(previous)
+    if (ambientTimer.current) clearTimeout(ambientTimer.current)
+    ambientTimer.current = window.setTimeout(() => setPrevAmbient(null), 300)
+  }, [ambientKey])
+
+  useEffect(() => () => {
+    if (leaveTimer.current) clearTimeout(leaveTimer.current)
+    if (ambientTimer.current) clearTimeout(ambientTimer.current)
+  }, [])
+
+  function renderPage(p: Page) {
+    if (p === 'overview') {
+      return (
+        <>
+          <Surface className="hero-card" variant="clear">
+            <div className={`hero-symbol ${signal.tone}`}>
+              <span key={signal.tone} className="symbol-pop">
+                {signal.tone === 'warning' ? <CircleAlert size={24} /> : <ShieldCheck size={24} />}
+              </span>
+            </div>
+            <div className="hero-body">
+              <div key={`${signal.key}-${signal.name}`} className="fade-swap">
+                <h2>{signal.name}</h2>
+                <p>{signal.text}</p>
+                <div className="hero-meta">
+                  <span className="meta-item">
+                    <Wifi size={14} aria-hidden="true" />
+                    {snapshot?.wifi_profile || '尚无目标 Wi-Fi'}
+                  </span>
+                  {snapshot?.last_recovery_seconds != null && (
+                    <>
+                      <span className="separator" aria-hidden="true" />
+                      <span className="meta-item tabular">
+                        上次恢复 {snapshot.last_recovery_seconds.toFixed(1)} 秒
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="hero-actions">
+              {advice?.primary === 'credentials' && (
+                <Button size="sm" variant="filled" className="chip-enter" onClick={() => { setCredentialRequest(key => key + 1); navigate('settings') }}>修改密码</Button>
+              )}
+              {advice && advice.primary !== 'none' && (
+                <Button
+                  size="sm"
+                  variant={advice.primary === 'unblock' ? 'filled' : undefined}
+                  className="chip-enter"
+                  loading={busy}
+                  onClick={() => { void operate({ type: 'unblock' }) }}
+                >解除认证暂停</Button>
+              )}
+              {!advice && canReconnect(status) && (
+                <Button size="sm" className="chip-enter" icon={<RefreshCw size={14} />} loading={busy} onClick={() => { void reconnect() }}>立即重连</Button>
+              )}
+              {status && status.service_state !== 'Running' && (
+                <Button size="sm" variant="filled" className="chip-enter" onClick={() => { void loadProfiles(); setConfigure(true) }}>配置守护</Button>
+              )}
+            </div>
+          </Surface>
+          <History key={overviewKey} />
+        </>
+      )
+    }
+    if (p === 'diagnose') return <Diagnosis />
+    return (
+      <>
+        <Settings
+          status={status}
+          profiles={profiles}
+          operate={operate}
+          busy={busy}
+          credentialRequest={credentialRequest}
+          configure={() => { void loadProfiles(); setConfigure(true) }}
+        />
+        <About update={update} openLink={openProjectLink} />
+      </>
+    )
+  }
 
   return (
     <div className="app-frame" data-maximized={maximized ? 'true' : 'false'}>
@@ -233,7 +376,7 @@ function App() {
           </SidebarFooter>
         </Sidebar>
       </div>
-      <main className="main-panel">
+      <main className="main-panel" ref={mainPanelRef}>
         <div className="page-shell">
           {update.showNotice && update.release && (
             <StatusBanner
@@ -255,10 +398,8 @@ function App() {
             </div>
           ) : setup ? (
             <div className="page-stage stage-wizard" data-dir={1}>
-              <div className="ambient-backdrop ambient-wizard" data-glisse-backdrop aria-hidden="true">
-                <div className="ambient-light" />
-              </div>
-              <div className="page-flow">
+              <AmbientLayers current="wizard" previous={prevAmbient} />
+              <div className="page-flow" data-state="enter" data-dir={1}>
                 <Wizard
                   profiles={profiles}
                   profileError={profileError}
@@ -291,64 +432,34 @@ function App() {
                   </Button>
                 )}
               </header>
-              <StatusBanner message={notice} onDismiss={() => setNotice('')} />
+              {showAttention && (
+                <StatusBanner
+                  tone="warning"
+                  message="校园网认证已暂停，需要处理。"
+                  onDismiss={() => setAttention(false)}
+                  action={<Button size="sm" onClick={() => navigate('overview')}>查看</Button>}
+                />
+              )}
+              <StatusBanner message={notice?.message ?? ''} tone={notice?.tone} onDismiss={() => setNotice(null)} />
               <div className={`page-stage stage-${page}`}>
-                <div className={`ambient-backdrop ambient-${page}`} data-glisse-backdrop aria-hidden="true">
-                  <div className="ambient-light" />
-                </div>
-                <div key={page} className="page-flow" data-dir={pageDir}>
-                  {page === 'overview' && (
-                    <>
-                      <Surface className="hero-card" variant="clear">
-                        <div className={`hero-symbol ${signal.tone}`}>
-                          <span key={signal.tone} className="symbol-pop">
-                            {signal.tone === 'warning' ? <CircleAlert size={24} /> : <ShieldCheck size={24} />}
-                          </span>
-                        </div>
-                        <div className="hero-body">
-                          <h2 key={signal.name} className="status-swap">{signal.name}</h2>
-                          <p>{signal.text}</p>
-                          <div className="hero-meta">
-                            <span className="meta-item">
-                              <Wifi size={14} aria-hidden="true" />
-                              {snapshot?.wifi_profile || '尚无目标 Wi-Fi'}
-                            </span>
-                            {snapshot?.last_recovery_seconds != null && (
-                              <>
-                                <span className="separator" aria-hidden="true" />
-                                <span className="meta-item tabular">
-                                  上次恢复 {snapshot.last_recovery_seconds.toFixed(1)} 秒
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <div className="hero-actions">
-                          {snapshot?.paused_reason && (
-                            <Button size="sm" variant="filled" onClick={() => navigate('settings')}>修改密码</Button>
-                          )}
-                          {snapshot?.paused_reason && (
-                            <Button size="sm" loading={busy} onClick={() => { void operate({ type: 'unblock' }) }}>仅解除暂停</Button>
-                          )}
-                          {!snapshot?.paused_reason && status?.service_state === 'Running' && (
-                            <Button size="sm" icon={<RefreshCw size={14} />} loading={busy} onClick={() => { void reconnect() }}>立即重连</Button>
-                          )}
-                          {status?.service_state !== 'Running' && (
-                            <Button size="sm" variant="filled" onClick={() => { void loadProfiles(); setConfigure(true) }}>配置守护</Button>
-                          )}
-                        </div>
-                      </Surface>
-                      <History key={overviewKey} />
-                    </>
-                  )}
-                  {page === 'diagnose' && <Diagnosis />}
-                  {page === 'settings' && (
-                    <>
-                      <Settings status={status} profiles={profiles} operate={operate} busy={busy} />
-                      <About update={update} openLink={openProjectLink} />
-                    </>
-                  )}
-                </div>
+                <AmbientLayers current={page} previous={prevAmbient} />
+                {(['overview', 'diagnose', 'settings'] as Page[]).map(p => {
+                  if (!visited.has(p)) return null
+                  const state = p === page ? 'enter' : p === leaving?.page ? 'exit' : 'hidden'
+                  const dir = p === page ? pageDir : p === leaving?.page ? leaving.dir : 1
+                  return (
+                    <div
+                      key={p}
+                      className={`page-flow${state === 'exit' ? ' page-exit-pos' : ''}`}
+                      data-state={state}
+                      data-dir={dir}
+                      aria-hidden={state !== 'enter' || undefined}
+                      inert={state !== 'enter' || undefined}
+                    >
+                      {renderPage(p)}
+                    </div>
+                  )
+                })}
               </div>
             </>
           )}
@@ -589,7 +700,9 @@ function History() {
             {loading ? '正在读取恢复历史…' : availability === 'unavailable' ? '历史暂不可用' : '暂无守护记录'}
           </p>
         )}
-        <p className="hint">首次检查时已异常的记录见下方时间线。</p>
+        {episodes.some(episode => episode.origin === 'initial_fault') && (
+          <p className="hint">首次检查时已异常的记录见下方时间线。</p>
+        )}
         {availability === 'partial' && <p className="hint">部分记录不可用。</p>}
       </Surface>
       <Surface className="content-card">
@@ -603,7 +716,7 @@ function History() {
           )}
         </div>
         {episodes.length ? (
-          <div className="episode-list">
+          <div className="episode-list fade-swap" key={`${range}-${date ?? 'all'}`}>
             {episodes.map(episode => <EpisodeRow key={episode.id} episode={episode} />)}
           </div>
         ) : (
@@ -665,48 +778,60 @@ function EpisodeRow({ episode }: { episode: Episode }) {
       </button>
       <SmoothCollapse open={open}>
         <div className="episode-details">
-          {steps ? (
-            <ol>
-              {steps.map(step => (
-                <li key={step.seq}>
-                  <time>{shortTime.format(step.happened_at_ms)}</time>
-                  <span>{stepLabels[step.kind] ?? step.kind}</span>
-                  <small>{stepLabels[step.result] ?? step.result}</small>
-                </li>
-              ))}
-            </ol>
-          ) : (
-            <p className="hint">{failed ? '详情暂不可用' : '正在读取详情…'}</p>
-          )}
+          <div key={steps ? 'ready' : 'loading'} className="fade-swap">
+            {steps ? (
+              <ol>
+                {steps.map(step => (
+                  <li key={step.seq}>
+                    <time>{shortTime.format(step.happened_at_ms)}</time>
+                    <span>{stepLabels[step.kind] ?? step.kind}</span>
+                    <small>{stepLabels[step.result] ?? step.result}</small>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="hint">{failed ? '详情暂不可用' : '正在读取详情…'}</p>
+            )}
+          </div>
         </div>
       </SmoothCollapse>
     </div>
   )
 }
 
-type DiagTone = 'waiting' | 'running' | 'good' | 'warning'
+type DiagTone = 'running' | 'good' | 'warning'
 
 function Diagnosis() {
   const [result, setResult] = useState<PortalDiagnosis | null>(null)
   const [runId, setRunId] = useState(0)
-  const [diagnosing, setDiagnosing] = useState(false)
+  const [diagnosing, setDiagnosing] = useState(true)
   const [exporting, setExporting] = useState(false)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<Notice | null>(null)
+  const [exported, setExported] = useState<string | null>(null)
+  const started = useRef(false)
+
+  // 打开页面就检查：诊断是只读的，不需要用户先点一下。
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    void run()
+  }, [])
 
   useEffect(() => {
-    if (!notice || inferNoticeTone(notice) !== 'good') return
-    const timer = window.setTimeout(() => setNotice(''), 4200)
+    if (!notice || notice.tone !== 'good' || exported) return
+    const timer = window.setTimeout(() => setNotice(null), 4200)
     return () => clearTimeout(timer)
-  }, [notice])
+  }, [notice, exported])
 
   async function run() {
     setDiagnosing(true)
-    setNotice('')
+    setNotice(null)
     try {
       setResult(await api.diagnose())
       setRunId(id => id + 1)
     } catch {
-      setNotice('无法运行连接诊断，请稍后重试')
+      setResult(null)
+      setNotice({ message: '无法运行连接诊断，请稍后重试', tone: 'warning' })
     } finally {
       setDiagnosing(false)
     }
@@ -714,23 +839,32 @@ function Diagnosis() {
 
   async function exportBundle() {
     setExporting(true)
-    setNotice('')
+    setNotice(null)
     try {
-      if (await api.exportDiagnostic()) setNotice('脱敏诊断包已导出')
+      const path = await api.exportDiagnostic()
+      setExported(path)
+      setNotice({ message: `诊断包已导出到桌面：${path.split(/[\\/]/).pop()}`, tone: 'good' })
     } catch {
-      setNotice('诊断包导出失败')
+      setExported(null)
+      setNotice({ message: '诊断包导出失败', tone: 'warning' })
     } finally {
       setExporting(false)
     }
   }
 
-  const wifiTone: DiagTone = diagnosing ? 'running' : !result ? 'waiting' : result.link ? 'good' : 'warning'
-  const netTone: DiagTone = diagnosing ? 'running' : !result?.internet ? 'waiting' : result.internet.online ? 'good' : 'warning'
+  function reveal() {
+    if (!exported) return
+    void api.revealDiagnostic(exported).catch(() => setNotice({ message: '无法打开所在文件夹', tone: 'warning' }))
+  }
+
+  const incomplete = '检测未完成'
+  const wifiTone: DiagTone = diagnosing ? 'running' : !result ? 'warning' : result.link ? 'good' : 'warning'
+  const netTone: DiagTone = diagnosing ? 'running' : !result?.internet ? 'warning' : result.internet.online ? 'good' : 'warning'
   const portalState = result?.portal?.state?.toLowerCase() ?? ''
   const portalTone: DiagTone = diagnosing
     ? 'running'
     : !result?.portal
-      ? 'waiting'
+      ? 'warning'
       : /(online|not_required|authenticated|ok|bypass)/.test(portalState) || result.internet?.online
         ? 'good'
         : 'warning'
@@ -738,19 +872,24 @@ function Diagnosis() {
   return (
     <>
       <div className="flex-actions">
-        <Button variant="filled" loading={diagnosing} disabled={exporting} icon={<Activity size={15} />} onClick={() => { void run() }}>
-          {diagnosing ? '正在诊断…' : '运行诊断'}
+        <Button variant="filled" loading={diagnosing} disabled={exporting} icon={<RefreshCw size={15} />} onClick={() => { void run() }}>
+          {diagnosing ? '正在诊断…' : '重新诊断'}
         </Button>
         <Button loading={exporting} disabled={diagnosing} icon={<Download size={15} />} onClick={() => { void exportBundle() }}>
           导出脱敏诊断包
         </Button>
       </div>
-      <StatusBanner message={notice} onDismiss={() => setNotice('')} />
+      <StatusBanner
+        message={notice?.message ?? ''}
+        tone={notice?.tone}
+        onDismiss={() => { setNotice(null); setExported(null) }}
+        action={exported ? <Button size="sm" onClick={reveal}>打开所在文件夹</Button> : undefined}
+      />
       <div className="diagnostic-grid">
         <DiagnosticCard
           icon={<Wifi size={18} />}
           title="校园 Wi-Fi"
-          value={result?.link?.state_label ?? (result ? '未发现目标网络' : '点击「运行诊断」开始检查')}
+          value={result?.link?.state_label ?? (result ? '未发现目标网络' : incomplete)}
           detail={result?.link?.profile_name}
           tone={wifiTone}
           runId={runId}
@@ -759,7 +898,7 @@ function Diagnosis() {
         <DiagnosticCard
           icon={<Activity size={18} />}
           title="网卡直连外网"
-          value={result?.internet ? (result.internet.online ? '外网可达' : '外网检查未通过') : '等待检测结果'}
+          value={result?.internet ? (result.internet.online ? '外网可达' : '外网检查未通过') : result ? '未取得外网检查结果' : incomplete}
           detail={result?.internet?.connectivity}
           tone={netTone}
           runId={runId}
@@ -768,7 +907,7 @@ function Diagnosis() {
         <DiagnosticCard
           icon={<Shield size={18} />}
           title="Dr.COM 门户"
-          value={result?.portal?.summary ?? result?.portal?.state ?? '等待检测结果'}
+          value={result?.portal?.summary ?? result?.portal?.state ?? (result ? '未取得门户状态' : incomplete)}
           tone={portalTone}
           runId={runId}
           delayIndex={2}
@@ -780,7 +919,6 @@ function Diagnosis() {
 }
 
 const DIAG_BADGE: Record<DiagTone, string> = {
-  waiting: '待检测',
   running: '检测中',
   good: '正常',
   warning: '需关注',
@@ -793,7 +931,9 @@ function DiagnosticCard({ icon, title, value, detail, tone, runId, delayIndex }:
     <Surface className={`diagnostic-card diag-${tone}`} style={{ '--stagger': `${delayIndex * 45}ms` } as React.CSSProperties}>
       <div className="diag-top">
         <span className={`diag-icon diag-icon-${tone}`} aria-hidden="true">{icon}</span>
-        <span className={`diag-badge diag-badge-${tone}`}>{DIAG_BADGE[tone]}</span>
+        <span className={`diag-badge diag-badge-${tone}`}>
+          <span key={tone} className="status-swap">{DIAG_BADGE[tone]}</span>
+        </span>
       </div>
       <h2>{title}</h2>
       <p key={`${runId}-${value}`} className="diag-value">{value}</p>
@@ -820,6 +960,9 @@ function RecentLogsCard() {
     catch { setLogs([]) }
     finally { setLoading(false) }
   }, [])
+
+  // 概要徽标要靠日志才能算出来，所以进来就先读一遍，不必等用户展开。
+  useEffect(() => { void loadLogs() }, [loadLogs])
 
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current)
@@ -853,7 +996,7 @@ function RecentLogsCard() {
   }
 
   const summaryBadge = logs === null
-    ? '点击查看活动记录'
+    ? '正在读取…'
     : analyzed.events.length === 0
       ? '暂无记录'
       : analyzed.issueCount > 0
@@ -875,7 +1018,7 @@ function RecentLogsCard() {
           <span className="log-heading-group">
             <strong>最近运行日志</strong>
             <span className={`log-summary-chip${analyzed.issueCount > 0 ? ' tone-warning' : analyzed.recoveredCount > 0 ? ' tone-good' : ''}`}>
-              {summaryBadge}
+              <span key={summaryBadge} className="status-swap">{summaryBadge}</span>
             </span>
           </span>
         </button>
@@ -913,12 +1056,12 @@ function RecentLogsCard() {
       <SmoothCollapse open={open}>
         <div className="logs-body">
           {loading && logs === null ? (
-            <div className="logs-empty">
+            <div className="logs-empty fade-swap">
               <Spinner size="sm" aria-hidden="true" />
               <span>正在读取最近运行日志…</span>
             </div>
           ) : !logs?.length ? (
-            <div className="logs-empty">
+            <div className="logs-empty fade-swap">
               <FileText size={20} aria-hidden="true" />
               <span>暂无运行日志</span>
               <small>后台服务记录到网络活动后会显示在这里。</small>
@@ -946,7 +1089,7 @@ function RecentLogsCard() {
                 </button>
                 <span className="raw-order-hint">按最新时间倒序 · 共 {logs.length} 行</span>
               </div>
-              <div className="raw-log-scroll" role="log" aria-label="原始运行日志">
+              <div key={rawFilter} className="raw-log-scroll fade-swap" role="log" aria-label="原始运行日志">
                 {filteredRaw.length ? filteredRaw.map(line => (
                   <div key={line.index} className={`raw-row level-${line.level.toLowerCase()}`}>
                     <span className="raw-time tabular">{line.time || '—'}</span>
@@ -1018,41 +1161,68 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
   )
 }
 
-function Settings({ status, profiles, busy, operate }: {
+function Settings({ status, profiles, busy, operate, credentialRequest, configure }: {
   status: GuardStatus | null; profiles: WifiProfile[]; busy: boolean; operate: (change: GuardChange) => Promise<string>
+  credentialRequest: number; configure: () => void
+}) {
+  const serviceState = status?.service_state
+  const available = serviceState === 'Running' && status?.snapshot != null
+  return (
+    <>
+      {available ? (
+        <NetworkSettings status={status} profiles={profiles} busy={busy} operate={operate} credentialRequest={credentialRequest} />
+      ) : (
+        <Surface className="content-card settings-card">
+          <h2>校园网络与恢复策略</h2>
+          <p className="hint">
+            {!status ? 'Veyrix 核心组件不可用，请重新安装 Veyrix。'
+              : serviceState === 'Running' ? '后台服务尚未发布守护状态，请稍后刷新。'
+                : '后台服务未运行，配置和恢复策略暂时无法修改。'}
+          </p>
+          {status && serviceState !== 'Running' && <Button variant="filled" size="sm" onClick={configure}>配置守护</Button>}
+        </Surface>
+      )}
+      <Preferences />
+    </>
+  )
+}
+
+function NetworkSettings({ status, profiles, busy, operate, credentialRequest }: {
+  status: GuardStatus | null; profiles: WifiProfile[]; busy: boolean; operate: (change: GuardChange) => Promise<string>
+  credentialRequest: number
 }) {
   const snapshot = status?.snapshot
   const effective = snapshot?.effective_config
-  const [theme, setTheme] = useState(() => localStorage.getItem('veyrix-theme') ?? 'system')
-  const [reduced, setReduced] = useState(prefersReducedTransparency)
   const wifiChoiceId = useId()
-  const themeChoiceId = useId()
   const [form, setForm] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [autostart, setAutostart] = useState(false)
   const [editHotspot, setEditHotspot] = useState('')
   const [recentHotspots, setRecentHotspots] = useState<string[]>([])
-  const [notice, setNotice] = useState('')
   const pass = useRef<HTMLInputElement>(null)
   const account = useRef<HTMLInputElement>(null)
-  const unblock = useRef<HTMLInputElement>(null)
 
+  function openForm() {
+    setForm(true)
+  }
+
+  // 表单展开后把光标放到第一个输入框：用 effect 保证 inert 已经撤掉，聚焦才不会落空。
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    localStorage.setItem('veyrix-theme', theme)
-    if (reduced) document.documentElement.setAttribute('data-glisse-refraction', 'off')
-    else document.documentElement.removeAttribute('data-glisse-refraction')
-    localStorage.setItem('veyrix-reduced', String(reduced))
-    void api.syncPreferences(theme, reduced).catch(() => undefined)
-  }, [theme, reduced])
-  useEffect(() => { void api.autostart().then(setAutostart).catch(() => undefined) }, [])
+    if (form) account.current?.focus()
+  }, [form])
 
   function toggleForm() {
-    setForm(current => {
-      if (current && pass.current) takePassword(pass.current)
-      return !current
-    })
+    if (!form) {
+      openForm()
+      return
+    }
+    if (pass.current) takePassword(pass.current)
+    setForm(false)
   }
+
+  // 从概览的「修改密码」进来：表单直接展开并聚焦，不用再找入口。
+  useEffect(() => {
+    if (credentialRequest > 0) openForm()
+  }, [credentialRequest])
 
   async function changeHotspot(name: string, add: boolean) {
     name = name.trim()
@@ -1076,7 +1246,8 @@ function Settings({ status, profiles, busy, operate }: {
     const password = takePassword(pass.current)
     const username = account.current.value.trim()
     if (!password || !username) return
-    const code = await operate({ type: 'update_credentials', credentials: { username, password }, unblock_after_save: unblock.current?.checked ?? true })
+    // 改密码的意图就是让认证恢复，所以保存后总是顺带解除暂停。
+    const code = await operate({ type: 'update_credentials', credentials: { username, password }, unblock_after_save: true })
     if (code === 'applied') setForm(false)
   }
 
@@ -1116,8 +1287,7 @@ function Settings({ status, profiles, busy, operate }: {
           <form onSubmit={event => { void savePassword(event) }} className="password-form">
             <label className="field">新账号<Input ref={account} required={form} maxLength={256} autoComplete="username" /></label>
             <label className="field">新密码<PasswordField ref={pass} required={form} maxLength={1024} autoComplete="new-password" /></label>
-            <label className="check-line"><Checkbox ref={unblock} defaultChecked />保存后自动解除认证暂停</label>
-            <Button type="submit" variant="filled" size="sm" loading={busy}>保存凭据</Button>
+            <Button type="submit" variant="filled" size="sm" loading={busy}>保存账号密码</Button>
           </form>
         </SmoothCollapse>
       </Surface>
@@ -1149,7 +1319,7 @@ function Settings({ status, profiles, busy, operate }: {
           <span>
             <strong>礼让热点</strong>
             <small className="tabular">
-              {effective ? `已配置 ${effective.ignore_profiles_count} 个热点，连接这些热点时不会自动拉回校园网。` : '等待后台服务发布恢复策略。'}
+              {effective ? <>已配置 <span key={effective.ignore_profiles_count} className="status-swap">{effective.ignore_profiles_count}</span> 个热点，连接这些热点时不会自动拉回校园网。</> : '等待后台服务发布恢复策略。'}
             </small>
           </span>
         </div>
@@ -1188,39 +1358,66 @@ function Settings({ status, profiles, busy, operate }: {
         </div>
       </Surface>
 
-      <Surface className="content-card settings-card">
-        <h2>桌面偏好</h2>
-        <Setting
-          label="登录时启动托盘"
-          description="开机登录后在系统托盘常驻快捷入口。"
-          checked={autostart}
-          change={value => {
-            void api.setAutostart(value).then(() => {
-              setAutostart(value)
-              localStorage.setItem('veyrix-autostart-set', 'true')
-            }).catch(() => setNotice('登录启动设置保存失败'))
-          }}
-        />
-        <div className="field">
-          <label htmlFor={themeChoiceId}>外观</label>
-          <Choice
-            id={themeChoiceId}
-            aria-label="外观"
-            readOnly
-            value={theme}
-            items={[{ value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }]}
-            onValueChange={value => { if (value) setTheme(value) }}
-          />
-        </div>
-        <Setting
-          label="减少透明与折射"
-          description="关闭液态玻璃背景与边缘光学折射，使用实色高对比面板。"
-          checked={reduced}
-          change={setReduced}
-        />
-        <StatusBanner message={notice} onDismiss={() => setNotice('')} />
-      </Surface>
     </>
+  )
+}
+
+function Preferences() {
+  const [theme, setTheme] = useState(() => localStorage.getItem('veyrix-theme') ?? 'system')
+  const [reduced, setReduced] = useState(prefersReducedTransparency)
+  const themeChoiceId = useId()
+  const [autostart, setAutostart] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  const themeApplied = useRef(false)
+  useEffect(() => {
+    const apply = () => {
+      document.documentElement.dataset.theme = theme
+      if (reduced) document.documentElement.setAttribute('data-glisse-refraction', 'off')
+      else document.documentElement.removeAttribute('data-glisse-refraction')
+    }
+    // 首次只是把已保存的外观落上去，不播过渡；之后每次切换都短暂地交叉过去。
+    if (themeApplied.current) fadeThemeChange(apply)
+    else { apply(); themeApplied.current = true }
+    localStorage.setItem('veyrix-theme', theme)
+    localStorage.setItem('veyrix-reduced', String(reduced))
+    void api.syncPreferences(theme, reduced).catch(() => undefined)
+  }, [theme, reduced])
+  useEffect(() => { void api.autostart().then(setAutostart).catch(() => undefined) }, [])
+
+  return (
+    <Surface className="content-card settings-card">
+      <h2>桌面偏好</h2>
+      <Setting
+        label="登录时启动托盘"
+        description="开机登录后在系统托盘常驻快捷入口。"
+        checked={autostart}
+        change={value => {
+          void api.setAutostart(value).then(() => {
+            setAutostart(value)
+            localStorage.setItem('veyrix-autostart-set', 'true')
+          }).catch(() => setNotice('登录启动设置保存失败'))
+        }}
+      />
+      <div className="field">
+        <label htmlFor={themeChoiceId}>外观</label>
+        <Choice
+          id={themeChoiceId}
+          aria-label="外观"
+          readOnly
+          value={theme}
+          items={[{ value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }]}
+          onValueChange={value => { if (value) setTheme(value) }}
+        />
+      </div>
+      <Setting
+        label="减少透明与折射"
+        description="关闭液态玻璃背景与边缘光学折射，使用实色高对比面板。"
+        checked={reduced}
+        change={setReduced}
+      />
+      <StatusBanner message={notice} onDismiss={() => setNotice('')} />
+    </Surface>
   )
 }
 

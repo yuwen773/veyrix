@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { Check, Pause, Play, Power, RefreshCw, Shield } from 'lucide-react'
 import { api } from './api'
-import { resultText, statusState, type GuardStatus } from './model'
+import { canReconnect, reconnectText, resultText, statusState, type GuardStatus } from './model'
 import { Surface } from './ui/primitives'
 
 function applySavedPreferences() {
@@ -18,6 +18,7 @@ function applySavedPreferences() {
 
 export default function TrayPopover() {
   const [status, setStatus] = useState<GuardStatus | null>(null)
+  const [coreError, setCoreError] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
   const [reconnected, setReconnected] = useState(false)
   const [toggling, setToggling] = useState(false)
@@ -32,7 +33,7 @@ export default function TrayPopover() {
 
   const refresh = useCallback(async () => {
     applySavedPreferences()
-    try { setStatus(await api.status()) } catch { setStatus(null) }
+    try { setStatus(await api.status()); setCoreError(false) } catch { setStatus(null); setCoreError(true) }
   }, [])
 
   useEffect(() => {
@@ -91,12 +92,8 @@ export default function TrayPopover() {
       if (code === 'issued') {
         setReconnected(true)
         window.setTimeout(() => setReconnected(false), 1800)
-      } else if (code === 'unavailable' && status?.service_state === 'Running') {
-        flash('需升级后台服务至 v0.4')
-      } else if (code === 'refused' && status?.snapshot?.direct_online) {
-        flash('当前已在线，无需重连')
       } else {
-        flash(resultText[code] ?? '重连暂不可用')
+        flash(reconnectText(code, status))
       }
     } catch {
       flash('重连接口暂不可用')
@@ -120,9 +117,9 @@ export default function TrayPopover() {
     }
   }
 
-  const signal = statusState(status)
+  const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
-  const canReconnect = status?.service_state === 'Running' && !snapshot?.paused_reason
+  const showReconnect = canReconnect(status)
   const isGuardEnabled = snapshot?.enabled ?? true
   const canToggleGuard = status?.service_state === 'Running' && snapshot !== null
 
@@ -135,10 +132,10 @@ export default function TrayPopover() {
         <div className="tray-status-bar">
           <span className="tray-status-left">
             <i className={`dot ${signal.tone}`} aria-hidden="true" />
-            <strong>{signal.name}</strong>
+            <strong key={signal.name} className="status-swap">{signal.name}</strong>
           </span>
           <span className="tray-wifi-name" title={snapshot?.wifi_profile || undefined}>
-            {hint || snapshot?.wifi_profile || '未配置'}
+            <span key={hint || snapshot?.wifi_profile || '未配置'} className="status-swap">{hint || snapshot?.wifi_profile || '未配置'}</span>
           </span>
         </div>
 
@@ -148,31 +145,37 @@ export default function TrayPopover() {
             <span>打开 Veyrix</span>
           </button>
 
-          <button
-            type="button"
-            role="menuitem"
-            className={`tray-menu-item${reconnected ? ' is-done' : ''}`}
-            disabled={!canReconnect || reconnecting || toggling}
-            onClick={() => { void handleReconnect() }}
-          >
-            {reconnected ? (
-              <Check size={15} className="symbol-pop" aria-hidden="true" />
-            ) : (
-              <RefreshCw size={15} className={reconnecting ? 'spin-icon' : ''} aria-hidden="true" />
-            )}
-            <span>{reconnected ? '已请求重连' : '立即重连'}</span>
-          </button>
+          {showReconnect && (
+            <button
+              type="button"
+              role="menuitem"
+              className={`tray-menu-item${reconnected ? ' is-done' : ''}`}
+              disabled={reconnecting || toggling}
+              onClick={() => { void handleReconnect() }}
+            >
+              {reconnected ? (
+                <Check size={15} className="symbol-pop" aria-hidden="true" />
+              ) : (
+                <RefreshCw size={15} className={reconnecting ? 'spin-icon' : ''} aria-hidden="true" />
+              )}
+              <span key={reconnected ? 'done' : 'idle'} className="status-swap">{reconnected ? '已请求重连' : '立即重连'}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            role="menuitem"
-            className="tray-menu-item"
-            disabled={!canToggleGuard || toggling || reconnecting}
-            onClick={() => { void handleToggleGuard() }}
-          >
-            {isGuardEnabled ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-            <span>{isGuardEnabled ? '暂停守护' : '恢复守护'}</span>
-          </button>
+          {canToggleGuard && (
+            <button
+              type="button"
+              role="menuitem"
+              className="tray-menu-item"
+              disabled={toggling || reconnecting}
+              onClick={() => { void handleToggleGuard() }}
+            >
+              <span key={isGuardEnabled ? 'on' : 'off'} className="symbol-pop" aria-hidden="true">
+                {isGuardEnabled ? <Pause size={15} /> : <Play size={15} />}
+              </span>
+              <span>{isGuardEnabled ? '暂停自动守护' : '恢复自动守护'}</span>
+            </button>
+          )}
         </div>
 
         <div className="tray-menu-footer">
