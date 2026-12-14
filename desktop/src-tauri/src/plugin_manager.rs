@@ -412,6 +412,12 @@ pub fn plugin_manager_install_local(
     Ok(snapshot)
 }
 
+// App launch requires separate consent after the verified scope is visible.
+// The installer preserves existing enablement unless permissions expand.
+fn enable_on_install(requested: bool, permissions: &[Permission]) -> bool {
+    requested && !permissions.contains(&Permission::AppsLaunchKnown)
+}
+
 pub(crate) fn install_verified_package(
     webview: &Webview,
     state: &PluginRuntimeState,
@@ -460,7 +466,11 @@ pub(crate) fn install_verified_package(
     }
 
     let outcome = manager
-        .install_bytes(&bytes, &state.trust_keys(), enable)
+        .install_bytes(
+            &bytes,
+            &state.trust_keys(),
+            enable_on_install(enable, &package.permissions),
+        )
         .map_err(|error| error.to_string());
     let mut installed = match outcome {
         Ok(_) => manager.get(&plugin_id).map_err(|error| error.to_string())?,
@@ -2118,6 +2128,18 @@ mod tests {
     }
 
     #[test]
+    fn launch_permission_requires_explicit_enable_after_install() {
+        let launch = Permission::AppsLaunchKnown;
+        assert!(!enable_on_install(true, &[launch]));
+        assert!(!enable_on_install(
+            true,
+            &[launch, Permission::BackgroundRun]
+        ));
+        assert!(enable_on_install(true, &[Permission::BackgroundRun]));
+        assert!(!enable_on_install(false, &[Permission::BackgroundRun]));
+    }
+
+    #[test]
     fn package_path_requires_vxp_before_any_io() {
         assert!(read_verified_package(Path::new("plugin.zip"), &[]).is_err());
     }
@@ -2588,6 +2610,7 @@ mod tests {
         manager.install_bytes(&bytes, &[key], false).unwrap();
         let id = "official.remote-dev-launcher";
         let plugin = manager.get(id).unwrap();
+        sync_lifecycle(&plugin).unwrap();
         assert_eq!(
             installed_view(&plugin, None).contributions[0].id,
             "remote-dev"
@@ -2634,8 +2657,9 @@ mod tests {
             "installed_disabled"
         );
         bridge.unregister_router(id).unwrap();
-        manager.set_enabled(id, true).unwrap();
-        register_worker(&bridge, &manager.get(id).unwrap()).unwrap();
+        let plugin = manager.set_enabled(id, true).unwrap();
+        sync_lifecycle(&plugin).unwrap();
+        register_worker(&bridge, &plugin).unwrap();
         let snapshot = call("remotedev.snapshot", json!({})).unwrap();
         assert!(
             snapshot["apps"]
@@ -2666,8 +2690,9 @@ mod tests {
         let outcome = call("remotedev.launch.now", app.clone()).unwrap();
         assert_eq!(outcome["result"], "already_running", "{outcome}");
         bridge.unregister_router(id).unwrap();
-        manager.set_enabled(id, false).unwrap();
-        register_worker(&bridge, &manager.get(id).unwrap()).unwrap();
+        let plugin = manager.set_enabled(id, false).unwrap();
+        sync_lifecycle(&plugin).unwrap();
+        register_worker(&bridge, &plugin).unwrap();
         assert!(call("remotedev.launch.now", app.clone()).is_err());
         call("remotedev.schedule.clear", app).unwrap();
         assert_eq!(

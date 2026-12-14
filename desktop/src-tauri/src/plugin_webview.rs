@@ -304,9 +304,9 @@ pub fn open(
     .data_directory(data_directory)
     .initialization_script(&initialization_script)
     .on_navigation(move |url| is_plugin_navigation(url, &expected_path))
-    .on_new_window(|_, _| NewWindowResponse::Deny)
-    .on_document_title_changed(|webview, title| {
-        #[cfg(debug_assertions)]
+    .on_new_window(|_, _| NewWindowResponse::Deny);
+    #[cfg(debug_assertions)]
+    let builder = builder.on_document_title_changed(|webview, title| {
         eprintln!("plugin WebView {} title: {title}", webview.label());
     });
     let webview = native_window.add_child(

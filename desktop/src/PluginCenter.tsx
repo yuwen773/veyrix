@@ -29,7 +29,7 @@ const permissionText: Record<PluginPermission, string> = {
   notifications: '系统通知',
   network_traffic_observe: '观察网络流量',
   background_run: '后台运行',
-  apps_launch_known: '手动启动已授权应用',
+  apps_launch_known: '启动已授权应用',
   windows_service: '安装 Windows 服务',
 }
 
@@ -49,6 +49,17 @@ const availabilityText: Record<string, string> = {
   plugin_version_blocked: '此版本已被紧急停用',
   plugin_version_below_minimum: '低于允许的最低版本',
   catalog_expired: '目录已过期',
+}
+
+function pluginStatus(plugin: InstalledPlugin) {
+  if (plugin.enabled) return '已启用'
+  return plugin.pausedAtUnixMs == null ? '未启用' : '已暂停'
+}
+
+function launchScope(plugin: InstalledPlugin | PluginMarketPackage) {
+  if (!plugin.knownApps?.length) return null
+  const background = plugin.permissions.includes('background_run')
+  return <strong>允许启动 {plugin.knownApps.join('、')}{background && ' · 启用后随登录启动并在后台调度'} · </strong>
 }
 
 function formatBytes(bytes: number) {
@@ -82,14 +93,14 @@ function MarketPackageCard({
           <strong>{item.name}</strong>
           <span className="count-badge">{item.version}</span>
           {current && <span className="count-badge">已安装</span>}
-          {installed && <span className="count-badge">{installed.enabled ? '已启用' : '已暂停'}</span>}
+          {installed && <span className="count-badge">{pluginStatus(installed)}</span>}
         </div>
         <p className="market-meta">{item.summary}</p>
         <p className="market-meta">
           {item.publisher} · {formatBytes(item.packageBytes)} · 稳定通道
         </p>
         <p className="market-meta">
-          {item.knownApps?.length ? <strong>允许启动 { item.knownApps.join("、") } · </strong> : null}
+          {launchScope(item)}
           {item.permissions.length
             ? item.permissions.map(value => permissionText[value]).join(' · ')
             : '未声明额外权限'}
@@ -145,13 +156,13 @@ function PluginCard({
         <div className="plugin-title">
           <strong>{plugin.name}</strong>
           <span className="count-badge">{plugin.version}</span>
-          <span className="count-badge">{plugin.enabled ? '已启用' : '已暂停'}</span>
+          <span className="count-badge">{pluginStatus(plugin)}</span>
         </div>
         <p className="market-meta">
           {plugin.publisher} · {plugin.id}
         </p>
         <p className="market-meta">
-          {plugin.knownApps?.length ? <strong>允许启动 { plugin.knownApps.join("、") } · </strong> : null}
+          {launchScope(plugin)}
           {plugin.permissions.length
             ? plugin.permissions.map(value => permissionText[value]).join(' · ')
             : '未声明额外权限'}
@@ -273,7 +284,7 @@ export default function PluginCenter({
     try {
       setSnapshot(await api.installPlugin(packagePath.trim(), enableAfterInstall))
       setPackagePath('')
-      setNotice(enableAfterInstall ? '插件已安装并启用。' : '插件已安装，目前保持暂停。')
+      setNotice('插件已安装。请在「已安装」中查看状态和授权范围。')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
       await refresh().catch(() => undefined)
@@ -288,7 +299,7 @@ export default function PluginCenter({
     setError('')
     setNotice('')
     try {
-      setSnapshot(await api.installMarketPlugin(item.pluginId, item.version, enableAfterInstall))
+      setSnapshot(await api.installMarketPlugin(item.pluginId, item.version, enableAfterInstall && !item.knownApps?.length))
       setNotice(`${item.name} ${item.version} 已从签名目录安装。`)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -373,7 +384,7 @@ export default function PluginCenter({
                 checked={enableAfterInstall}
                 onChange={event => setEnableAfterInstall(event.target.checked)}
               />
-              安装后自动启用
+              安装后自动启用（启动应用类插件需单独启用）
             </label>
           </div>
           {marketLoading && !marketSnapshot ? (
@@ -390,7 +401,7 @@ export default function PluginCenter({
                   item={item}
                   installed={installed}
                   busy={installingMarketId === key}
-                  enable={enableAfterInstall}
+                  enable={enableAfterInstall && !item.knownApps?.length}
                   onInstall={() => void installFromMarket(item)}
                   onOpen={() => installed && openPlugin(installed.id)}
                 />
@@ -427,7 +438,7 @@ export default function PluginCenter({
                   checked={enableAfterInstall}
                   onChange={event => setEnableAfterInstall(event.target.checked)}
                 />
-                安装后启用
+                安装后启用（启动应用类插件需单独启用）
               </label>
               <Button
                 size="sm"
