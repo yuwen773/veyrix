@@ -1,0 +1,9 @@
+{
+  "identifier": "plugin-spike-bridge",
+  "description": "Only the generic spike bridge is available to the isolated plugin WebView",
+  "webviews": ["veyrix-plugin-*"],
+  "permissions": [
+    "allow-plugin-bridge-invoke",
+    "allow-plugin-spike-finish"
+  ]
+}

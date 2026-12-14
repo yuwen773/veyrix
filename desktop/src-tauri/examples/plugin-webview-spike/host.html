@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Veyrix Plugin Host Spike</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+        background: #edf1f5;
+        color: #20242a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        min-height: 100vh;
+        margin: 0;
+        background:
+          radial-gradient(circle at 20% 0%, rgb(104 132 255 / 22%), transparent 42%),
+          #edf1f5;
+      }
+
+      main {
+        width: 240px;
+        padding: 28px 22px;
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+      }
+
+      p {
+        margin: 0;
+        color: #657080;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      nav {
+        display: grid;
+        gap: 8px;
+        margin-top: 28px;
+      }
+
+      span {
+        padding: 10px 12px;
+        border: 1px solid rgb(74 97 130 / 18%);
+        border-radius: 10px;
+        background: rgb(255 255 255 / 52%);
+        font-size: 13px;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          background: #11151b;
+          color: #f4f7fb;
+        }
+
+        body {
+          background:
+            radial-gradient(circle at 20% 0%, rgb(104 132 255 / 22%), transparent 42%),
+            #11151b;
+        }
+
+        p {
+          color: #aab4c2;
+        }
+
+        span {
+          border-color: rgb(180 198 222 / 15%);
+          background: rgb(255 255 255 / 5%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Veyrix</h1>
+      <p>宿主页面由独立的 app.host 源加载。</p>
+      <nav aria-label="示例导航">
+        <span>守护概览</span>
+        <span>连接诊断</span>
+        <span>插件</span>
+      </nav>
+    </main>
+    <script src="host.js"></script>
+  </body>
+</html>

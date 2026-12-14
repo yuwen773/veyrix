@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Traffic Monitor Plugin Spike</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+        background: transparent;
+        color: #20242a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        background: transparent;
+      }
+
+      main {
+        height: 100%;
+        padding: 24px;
+        overflow: hidden;
+        border: 1px solid rgb(74 97 130 / 18%);
+        border-radius: 20px;
+        background:
+          linear-gradient(145deg, rgb(255 255 255 / 86%), rgb(245 248 252 / 66%));
+        box-shadow: 0 20px 60px rgb(35 52 83 / 14%);
+        backdrop-filter: blur(24px);
+      }
+
+      header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 20px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 24px;
+      }
+
+      p {
+        margin: 0;
+        color: #657080;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      .badge {
+        flex: none;
+        padding: 6px 9px;
+        border-radius: 999px;
+        background: rgb(76 111 255 / 12%);
+        color: #415fcc;
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-top: 32px;
+      }
+
+      article {
+        padding: 18px;
+        border: 1px solid rgb(74 97 130 / 12%);
+        border-radius: 14px;
+        background: rgb(255 255 255 / 58%);
+      }
+
+      strong {
+        display: block;
+        margin-top: 8px;
+        font-size: 22px;
+      }
+
+      .probe {
+        margin-top: 18px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: rgb(76 111 255 / 8%);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color: #f4f7fb;
+        }
+
+        main {
+          border-color: rgb(180 198 222 / 15%);
+          background:
+            linear-gradient(145deg, rgb(34 40 50 / 90%), rgb(19 24 31 / 76%));
+          box-shadow: 0 20px 60px rgb(0 0 0 / 36%);
+        }
+
+        p {
+          color: #aab4c2;
+        }
+
+        .badge {
+          background: rgb(121 148 255 / 18%);
+          color: #adc0ff;
+        }
+
+        article {
+          border-color: rgb(180 198 222 / 10%);
+          background: rgb(255 255 255 / 5%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>流量监控</h1>
+          <p>独立插件 WebView，来源为 official.traffic-monitor。</p>
+        </div>
+        <span class="badge">P1 验证</span>
+      </header>
+      <section class="cards" aria-label="示例流量摘要">
+        <article>
+          <p>上传</p>
+          <strong>12.4 MiB</strong>
+        </article>
+        <article>
+          <p>下载</p>
+          <strong>286 MiB</strong>
+        </article>
+      </section>
+      <p id="probe" class="probe" role="status">正在验证插件权限边界...</p>
+    </main>
+    <script src="probe.js"></script>
+  </body>
+</html>
