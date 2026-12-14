@@ -64,6 +64,10 @@ fn main() {
             "plugin_view_bounds",
             "plugin_view_theme",
             "plugin_view_close",
+            // 仅存在于 spike 示例：plugin_spike_ping 只在此声明、不在能力里授权，
+            // 是 probe.js 用来断言“插件 WebView 调用宿主命令会被拒绝”的负例；
+            // 删除后该断言会退化成“命令不存在”，隔离证据随之失效。
+            // plugin_spike_finish 则是在能力中授权的回报命令。
             "plugin_spike_ping",
             "plugin_spike_finish",
         ]));
