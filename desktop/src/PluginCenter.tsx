@@ -51,6 +51,33 @@ const availabilityText: Record<string, string> = {
   catalog_expired: '目录已过期',
 }
 
+const marketMessages: Array<[string, string]> = [
+  ['no trusted plugin catalog signing key', '当前构建未配置官方插件信任公钥，无法检查或安装市场插件。'],
+  ['no trusted official plugin signing key', '当前构建未配置官方插件信任公钥，无法安装市场插件。'],
+  ['plugin_catalog_cache_empty', '尚未缓存官方插件目录。'],
+  ['plugin_market_refresh_busy', '插件市场正在刷新，请稍后重试。'],
+  ['plugin_market_operation_busy', '插件市场正在处理其他操作，请稍后重试。'],
+  ['plugin_catalog_changed_during_download', '官方插件目录在下载期间已更新，请重试。'],
+  ['plugin_package_cache_invalid', '插件包缓存无效，请重试。'],
+  ['plugin_catalog_security_floor_corrupt', '插件目录安全基线损坏，已阻止自动修复。'],
+  ['plugin catalog download failed', '官方插件目录下载失败，请检查网络后重试。'],
+  ['plugin catalog verification failed', '官方插件目录校验失败。'],
+  ['plugin catalog cache failed verification', '本机插件目录缓存校验失败，已保留上次有效目录。'],
+  ['plugin catalog cache is unavailable', '本机插件目录缓存不可用。'],
+  ['plugin catalog could not be repaired', '插件目录缓存修复失败。'],
+  ['plugin catalog could not be committed', '插件目录缓存提交失败。'],
+  ['plugin catalog policy could not be published', '插件目录策略保存失败。'],
+  ['plugin market cache failed', '插件市场缓存失败。'],
+  ['plugin package download failed', '插件包下载失败，请检查网络后重试。'],
+  ['plugin download directory is unavailable', '插件下载目录不可用。'],
+  ['plugin download file is unavailable', '插件下载文件不可用。'],
+]
+
+function marketMessage(value: string) {
+  const match = marketMessages.find(([prefix]) => value.includes(prefix))
+  return match ? match[1] : value
+}
+
 function pluginStatus(plugin: InstalledPlugin) {
   if (plugin.enabled) return '已启用'
   return plugin.pausedAtUnixMs == null ? '未启用' : '已暂停'
@@ -327,7 +354,8 @@ export default function PluginCenter({
           <Button
             size="sm"
             icon={marketLoading ? <LoaderCircle className="spin-icon" size={14} /> : <RefreshCw size={14} />}
-            disabled={marketLoading}
+            disabled={marketLoading || snapshot?.trustConfigured === false}
+            title={snapshot?.trustConfigured === false ? '当前构建未配置官方插件信任公钥' : undefined}
             onClick={() => void refreshMarket(true)}
           >
             检查更新
@@ -349,14 +377,14 @@ export default function PluginCenter({
             )}
           </div>
         )}
-        {marketError && (
+        {marketError && snapshot?.trustConfigured !== false && (
           <div className="notice warning" role="alert">
-            {marketError}
+            {marketMessage(marketError)}
           </div>
         )}
         {marketSnapshot?.errors.map(value => (
           <div className="notice warning" role="alert" key={value}>
-            {value}
+            {marketMessage(value)}
           </div>
         ))}
         {snapshot?.errors.map(value => (
