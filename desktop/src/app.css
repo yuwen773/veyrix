@@ -258,6 +258,13 @@
   }
 
   .sidebar-footer > span { color: var(--muted); font-size: 11px; letter-spacing: .01em }
+
+  .plugin-webview-surface {
+    min-height: calc(100dvh - var(--titlebar-height) - 48px);
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+  }
   .service-pill {
     display: flex;
     align-items: center;

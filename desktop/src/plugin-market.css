@@ -6,6 +6,12 @@
 
 .market-layout { gap: 18px }
 .market-section h2 { margin: 0; font-size: 16px }
+.market-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 
 .market-layout .market-toolbar,
 .market-layout .market-plugin {
@@ -44,6 +50,46 @@
 }
 .market-plugin p { margin: 2px 0; font-size: 13px }
 .market-plugin .market-meta { font-size: 12px }
+.market-plugin .market-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--warning, #b45309);
+  font-size: 12px;
+}
+
+.market-catalog-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 9px 13px;
+  border: 1px solid var(--stroke);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+}
+.market-catalog-status span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.market-advanced {
+  display: grid;
+  gap: 10px;
+}
+.market-advanced > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
 
 .market-actions,
 .market-confirm,
@@ -66,3 +112,56 @@
 .market-layout .market-empty { padding: 16px; font-size: 13px }
 .market-progress { font-size: 13px }
 .market-progress progress { flex: 1 1 120px }
+
+.plugin-mark {
+  width: 46px;
+  height: 46px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: var(--tint);
+  color: var(--accent);
+}
+.plugin-mark[data-tone="live"] {
+  background: var(--good-bg);
+  color: var(--good);
+}
+.plugin-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.plugin-confirm {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--stroke);
+  font-size: 12.5px;
+}
+.plugin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.plugin-check input { accent-color: var(--accent-strong) }
+.plugin-install-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.plugin-install-row .lg-input { flex: 1 1 360px }
+
+@media (max-width: 720px) {
+  .plugin-mark { display: none }
+  .plugin-install-row .lg-input { flex-basis: 100% }
+}

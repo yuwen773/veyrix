@@ -8,7 +8,7 @@ import {
 } from 'lucide-react'
 import mark from '../../assets/brand/png/mark/logo-iris-64.png'
 import { About, useDesktopUpdate } from './About'
-import { api, type ProjectLink } from './api'
+import { api, type PluginMarketSnapshot, type PluginSnapshot, type ProjectLink } from './api'
 import { buildActivityEvents, type ActivityEvent } from './logs'
 import {
   canReconnect, changeText, episodeLabels, pauseAdvice, phases, reconnectText, resultText, selectProfile,
@@ -28,35 +28,47 @@ import './app.css'
 
 const Trend = lazy(() => import('./Trend'))
 const TrayPopover = lazy(() => import('./TrayPopover'))
-const marketLab = import.meta.env.MODE === 'market-lab' || import.meta.env.MODE === 'traffic-lab'
-const PluginMarket = marketLab
-  ? lazy(() => import('./PluginMarket'))
-  : null
-const TrafficMonitor = marketLab
-  ? lazy(() => import('./TrafficMonitor'))
-  : null
-type Page = 'overview' | 'diagnose' | 'market' | 'installed' | 'traffic' | 'settings'
-const PAGE_ORDER: Record<Page, number> = { overview: 0, diagnose: 1, market: 2, installed: 3, traffic: 3, settings: 4 }
+const PluginCenter = lazy(() => import('./PluginCenter'))
+type StaticPage = 'overview' | 'diagnose' | 'market' | 'installed' | 'settings'
+type PluginPage = `plugin:${string}`
+type Page = StaticPage | PluginPage
+const STATIC_PAGES: StaticPage[] = ['overview', 'diagnose', 'market', 'installed', 'settings']
+const PAGE_ORDER: Record<StaticPage, number> = { overview: 0, diagnose: 1, market: 2, installed: 3, settings: 4 }
+
+function pluginPageId(page: Page) {
+  return page.startsWith('plugin:') ? page.slice('plugin:'.length) : null
+}
+
+function pageOrder(page: Page) {
+  return pluginPageId(page) ? 4 : PAGE_ORDER[page as StaticPage]
+}
 
 function initialPageFromUrl(): Page {
   const param = new URLSearchParams(window.location.search).get('page')
-  if (marketLab && (param === 'market' || param === 'installed')) return param
-  return param === 'diagnose' || param === 'settings' ? param : 'overview'
+  if (param?.startsWith('plugin:') && param.length > 'plugin:'.length) return param as PluginPage
+  return param === 'diagnose' || param === 'market' || param === 'installed' || param === 'settings'
+    ? param
+    : 'overview'
 }
 
-const PAGE_META: Record<Page, { title: string; subtitle: string }> = {
+const PAGE_META: Record<StaticPage, { title: string; subtitle: string }> = {
   overview: { title: '守护概览', subtitle: '查看校园网实时状态与最近恢复记录' },
   diagnose: { title: '连接诊断', subtitle: '检查校园 Wi-Fi、直连外网与门户状态，浏览活动日志' },
   market: { title: '发现插件', subtitle: '浏览适用于 Veyrix 的官方插件' },
   installed: { title: '已安装', subtitle: '打开和管理本机插件' },
-  traffic: { title: '流量监控', subtitle: '按小时查看应用收发和网卡用量' },
   settings: { title: '守护设置', subtitle: '管理校园网络目标、恢复策略与桌面外观' },
+}
+
+function pageMeta(page: Page) {
+  return pluginPageId(page)
+    ? { title: '插件', subtitle: '插件页面在当前 Veyrix 窗口内独立运行' }
+    : PAGE_META[page as StaticPage]
 }
 
 const NAV_ITEMS = [
   ['overview', Shield, '守护概览'],
   ['diagnose', Activity, '连接诊断'],
-  ...(marketLab ? [['plugins', Puzzle, '插件']] as const : []),
+  ['plugins', Puzzle, '插件'],
   ['settings', Settings2, '守护设置'],
 ] as const
 
@@ -110,6 +122,11 @@ function App() {
   const [profiles, setProfiles] = useState<WifiProfile[]>([])
   const [profileError, setProfileError] = useState(false)
   const [page, setPage] = useState<Page>(initialPageFromUrl)
+  const [pluginSnapshot, setPluginSnapshot] = useState<PluginSnapshot | null>(null)
+  const [pluginsLoading, setPluginsLoading] = useState(true)
+  const [marketSnapshot, setMarketSnapshot] = useState<PluginMarketSnapshot | null>(null)
+  const [marketLoading, setMarketLoading] = useState(true)
+  const [marketError, setMarketError] = useState('')
   const [pluginsOpen, setPluginsOpen] = useState(true)
   const [pageDir, setPageDir] = useState<1 | -1>(1)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -132,6 +149,7 @@ function App() {
   const leaveId = useRef(0)
   const ambientTimer = useRef<number | null>(null)
   const lastAmbient = useRef<string>('overview')
+  const activePlugin = useRef<string | null>(null)
 
   function openProjectLink(link: ProjectLink) {
     void api.openProjectLink(link).catch(() => setNotice({ message: '无法打开默认浏览器', tone: 'warning' }))
@@ -142,10 +160,10 @@ function App() {
   const navigate = useCallback((next: Page) => {
     setConfigure(false)
     setAttention(false)
-    if (next === 'market' || next === 'installed' || next === 'traffic') setPluginsOpen(true)
+    if (next === 'market' || next === 'installed' || pluginPageId(next)) setPluginsOpen(true)
     const current = pageRef.current
     if (current === next) return
-    const dir: 1 | -1 = PAGE_ORDER[next] >= PAGE_ORDER[current] ? 1 : -1
+    const dir: 1 | -1 = pageOrder(next) >= pageOrder(current) ? 1 : -1
     setPageDir(dir)
     leaveId.current += 1
     setLeaving({ page: current, dir, id: leaveId.current })
@@ -165,9 +183,41 @@ function App() {
     try { setProfiles(await api.wifi()) } catch { setProfileError(true) }
   }, [])
 
+  const refreshPlugins = useCallback(async () => {
+    setPluginsLoading(true)
+    try {
+      setPluginSnapshot(await api.plugins())
+    } catch {
+      setPluginSnapshot({
+        plugins: [],
+        errors: ['无法读取本机插件状态'],
+        trustConfigured: false,
+      })
+    } finally {
+      setPluginsLoading(false)
+    }
+  }, [])
+
+  const refreshMarket = useCallback(async (force = false) => {
+    setMarketLoading(true)
+    setMarketError('')
+    try {
+      const snapshot = await api.refreshPluginMarket(force)
+      setMarketSnapshot(snapshot)
+      const local = await api.plugins().catch(() => null)
+      if (local) setPluginSnapshot(local)
+    } catch (reason) {
+      setMarketError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setMarketLoading(false)
+    }
+  }, [])
+
   useEffect(() => {
     void refresh().finally(() => setInitialized(true))
     void loadProfiles()
+    void refreshPlugins()
+    void refreshMarket(false)
     const timer = window.setInterval(() => { void refresh() }, 5000)
     let stop: undefined | (() => void)
     let cancelled = false
@@ -178,14 +228,16 @@ function App() {
       else stop = unlisten
     }).catch(() => undefined)
     return () => { cancelled = true; stop?.(); clearInterval(timer) }
-  }, [refresh, loadProfiles])
+  }, [refresh, loadProfiles, refreshPlugins, refreshMarket])
 
   useEffect(() => {
     // 用户点了系统通知才进来：只提醒，不把人从正在填的表单里拽走。
     const attention = listen('guard-attention', () => { setAttention(true); void refresh() })
     const navEvent = listen<string>('navigate-page', event => {
       const target = event.payload
-      if (target === 'overview' || target === 'diagnose' || target === 'settings') navigate(target)
+      if (target === 'overview' || target === 'diagnose' || target === 'market' || target === 'installed' || target.startsWith('plugin:')) {
+        navigate(target as Page)
+      }
     })
     const maxEvent = listen<boolean>('window-maximized', event => {
       setMaximized(Boolean(event.payload))
@@ -243,13 +295,102 @@ function App() {
     if (initialized && status?.service_state === 'NotInstalled') setConfigure(true)
   }, [initialized, status?.service_state])
 
-  const pluginPage = page === 'market' || page === 'installed' || page === 'traffic'
+  useEffect(() => {
+    const pluginId = pluginPageId(page)
+    if (!pluginId) {
+      if (activePlugin.current) {
+        void api.closePluginView(activePlugin.current).catch(() => undefined)
+        activePlugin.current = null
+      }
+      return
+    }
+    const panel = mainPanelRef.current
+    if (!panel) return
+    activePlugin.current = pluginId
+    const rect = panel.getBoundingClientRect()
+    void api.openPluginView(pluginId, {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    }).then(() => api.setPluginViewTheme(
+      pluginId,
+      document.documentElement.dataset.theme ?? 'system',
+    )).catch(reason => {
+      setNotice({
+        message: reason instanceof Error ? `无法打开插件：${reason.message}` : '无法打开插件页面',
+        tone: 'warning',
+      })
+      navigate('installed')
+    })
+    return () => {
+      if (activePlugin.current === pluginId) activePlugin.current = null
+      void api.closePluginView(pluginId).catch(() => undefined)
+    }
+  }, [navigate, page])
+
+  useEffect(() => {
+    const pluginId = pluginPageId(page)
+    if (!pluginId) return
+    const panel = mainPanelRef.current
+    if (!panel) return
+    let frame = 0
+    const update = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const rect = panel.getBoundingClientRect()
+        void api.setPluginViewBounds(pluginId, {
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height,
+        }).catch(() => undefined)
+      })
+    }
+    const observer = new ResizeObserver(update)
+    observer.observe(panel)
+    window.addEventListener('resize', update)
+    update()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [page])
+
+  useEffect(() => {
+    const pluginId = pluginPageId(page)
+    if (!pluginId) return
+    const root = document.documentElement
+    const sync = () => {
+      void api.setPluginViewTheme(pluginId, root.dataset.theme ?? 'system').catch(() => undefined)
+    }
+    const observer = new MutationObserver(sync)
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+    sync()
+    return () => observer.disconnect()
+  }, [page])
+
+  useEffect(() => {
+    const active = pluginPageId(page)
+    if (!active || !pluginSnapshot) return
+    if (!pluginSnapshot.plugins.some(plugin => plugin.id === active)) navigate('installed')
+  }, [navigate, page, pluginSnapshot])
+
+  const pluginPage = page === 'market' || page === 'installed' || Boolean(pluginPageId(page))
+  const pluginNavigation = (pluginSnapshot?.plugins ?? [])
+    .filter(plugin => plugin.enabled)
+    .flatMap(plugin => plugin.contributions.map(contribution => ({
+      key: `${plugin.id}:${contribution.id}`,
+      pluginId: plugin.id,
+      label: contribution.label,
+    })))
   const setup = configure && !pluginPage
   const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
   const advice = signal.key === 'paused' ? pauseAdvice(snapshot?.paused_reason) : null
   const showAttention = attention && signal.key === 'paused' && !setup && page !== 'overview'
-  const activeNav = setup ? null : page === 'traffic' ? 'installed' : page
+  const activeNav = setup ? null : page
   const navPill = useActivePill(pluginPage ? (pluginsOpen ? null : 'plugins') : activeNav)
   // 插件页暂与诊断页共用同一层光学焦散，等各自视觉定稿再拆。
   const ambientKey = setup ? 'wizard' : pluginPage ? 'diagnose' : page
@@ -330,18 +471,29 @@ function App() {
       )
     }
     if (p === 'diagnose') return <Diagnosis />
-    if ((p === 'market' || p === 'installed') && PluginMarket) {
+    const installedPluginId = pluginPageId(p)
+    if (installedPluginId) {
       return (
-        <Suspense fallback={<Spinner size="sm" />}>
-          <PluginMarket view={p} openMarket={() => navigate('market')}
-            openInstalled={() => navigate('installed')} openTraffic={() => navigate('traffic')} />
-        </Suspense>
+        <div className="plugin-webview-surface" aria-label="插件页面承载区">
+          <Spinner size="sm" />
+        </div>
       )
     }
-    if (p === 'traffic' && TrafficMonitor) {
+    if (p === 'market' || p === 'installed') {
       return (
         <Suspense fallback={<Spinner size="sm" />}>
-          <TrafficMonitor back={() => navigate('installed')} />
+          <PluginCenter
+            view={p}
+            snapshot={pluginSnapshot}
+            setSnapshot={setPluginSnapshot}
+            loading={pluginsLoading}
+            refresh={refreshPlugins}
+            marketSnapshot={marketSnapshot}
+            marketLoading={marketLoading}
+            marketError={marketError}
+            refreshMarket={refreshMarket}
+            openPlugin={pluginId => navigate(`plugin:${pluginId}`)}
+          />
         </Suspense>
       )
     }
@@ -407,6 +559,18 @@ function App() {
                           <span>已安装</span>
                         </SidebarMenuSubButton>
                       </SidebarMenuSubItem>
+                      {pluginNavigation.map(item => {
+                        const target: Page = `plugin:${item.pluginId}`
+                        return (
+                          <SidebarMenuSubItem key={item.key}>
+                            <SidebarMenuSubButton data-nav-key={target} isActive={activeNav === target}
+                              onClick={() => navigate(target)}>
+                              <Activity size={14} aria-hidden="true" />
+                              <span>{item.label}</span>
+                            </SidebarMenuSubButton>
+                          </SidebarMenuSubItem>
+                        )
+                      })}
                     </SidebarMenuSub>
                   </SidebarMenuItem>
                 ) : (
@@ -472,8 +636,8 @@ function App() {
             <>
               <header className="page-header">
                 <div key={page} className="page-heading" data-dir={pageDir}>
-                  <h1>{PAGE_META[page].title}</h1>
-                  <p>{PAGE_META[page].subtitle}</p>
+                  <h1>{pageMeta(page).title}</h1>
+                  <p>{pageMeta(page).subtitle}</p>
                 </div>
                 {page === 'overview' && (
                   <Button
@@ -500,7 +664,7 @@ function App() {
               <StatusBanner message={notice?.message ?? ''} tone={notice?.tone} onDismiss={() => setNotice(null)} />
               <div className={`page-stage stage-${page}`}>
                 <AmbientLayers current={page} previous={prevAmbient} />
-                {(['overview', 'diagnose', 'market', 'installed', 'traffic', 'settings'] as Page[]).map(p => {
+                {([...STATIC_PAGES, ...(pluginPageId(page) ? [page] : [])] as Page[]).map(p => {
                   if (!visited.has(p)) return null
                   const state = p === page ? 'enter' : p === leaving?.page ? 'exit' : 'hidden'
                   const dir = p === page ? pageDir : p === leaving?.page ? leaving.dir : 1
