@@ -157,8 +157,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           npm run --prefix desktop verify
-          cargo test -p veyrix-desktop --locked --features trusted-bootstrap
-          cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap --all-targets -- -D warnings
+          cargo test -p veyrix-desktop --locked --features trusted-bootstrap,plugin-catalog-v2
+          cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap,plugin-catalog-v2 --all-targets -- -D warnings
       - name: Trial package
         run: |
           $PSNativeCommandUseErrorActionPreference = $true

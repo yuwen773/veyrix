@@ -34,7 +34,7 @@ try {
     $payload = Join-Path $payloadDirectory 'veyrix.exe'
     Copy-Item -LiteralPath $core -Destination $payload
     $env:VEYRIX_CORE_BINARY = $payload
-    cargo build --locked --release -p veyrix-desktop --target x86_64-pc-windows-msvc --features trusted-bootstrap --bin veyrix-bootstrap
+    cargo build --locked --release -p veyrix-desktop --target x86_64-pc-windows-msvc --features trusted-bootstrap,plugin-catalog-v2 --bin veyrix-bootstrap
     $build = Join-Path $target 'x86_64-pc-windows-msvc/release'
     $bootstrap = Join-Path $build 'veyrix-bootstrap.exe'
     $dumpbin = (Get-Command dumpbin.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -60,7 +60,7 @@ try {
             }
         }
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $bundleConfig -Encoding utf8
-    npm.cmd --prefix desktop run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config $bundleConfig
+    npm.cmd --prefix desktop run tauri -- build --target x86_64-pc-windows-msvc --features plugin-catalog-v2 --bundles nsis --config $bundleConfig
 
     $installer = Join-Path $build "bundle/nsis/Veyrix_${version}_x64-setup.exe"
     node.exe desktop/scripts/check-bundle-size.mjs $installer
