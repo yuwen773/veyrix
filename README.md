@@ -251,6 +251,7 @@ GNU 工具链（`x86_64-pc-windows-gnu` + WinLibs `windres`）同时在 CI 中�
 | [docs/PLUGIN_MIGRATION_RUNBOOK.md](docs/PLUGIN_MIGRATION_RUNBOOK.md) | 旧流量服务和数据库族迁移、验收与回退步骤 |
 | [docs/PLUGIN_RELEASE_RUNBOOK.md](docs/PLUGIN_RELEASE_RUNBOOK.md) | 官方插件候选包、真实验签、Release 和目录发布门禁 |
 | [docs/PLUGIN_RUNTIME_ARCHITECTURE.md](docs/PLUGIN_RUNTIME_ARCHITECTURE.md) | 插件运行时隔离证据和待验收矩阵 |
+| [docs/releases/v0.4.0-rc.3.md](docs/releases/v0.4.0-rc.3.md) | `v0.4.0-rc.3` 候选预发布说明 |
 | [docs/releases/v0.4.0-rc.2.md](docs/releases/v0.4.0-rc.2.md) | `v0.4.0-rc.2` 候选预发布说明 |
 | [docs/BRAND.md](docs/BRAND.md) | Veyrix 品牌视觉规范与色板定义（`assets/brand/`） |
 
