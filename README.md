@@ -61,6 +61,8 @@
   - 认证前写前落盘（WAL），发包结果未知时进入只读复检与受控退避，明确凭据/绑定拒绝立即持久安全暂停，避免账号锁死。
 - **14 日本地恢复历史**
   - 后台服务内置轻量 SQLite 记录最近 14 个自然日的断网恢复轨迹与耗时，通过独立只读命名管道供桌面端渲染趋势图与时间线，零遥测、零外部上报。
+- **插件平台与官方插件市场（本地技术验证阶段）**
+  - 桌面宿主提供签名目录、受控下载、安装事务、受限插件 WebView、通用 IPC 桥和动态插件导航。首个官方插件“流量监控”的源码与构建已迁出宿主，正式公开目录和 Release 尚未发布。
 
 ---
 
@@ -243,7 +245,13 @@ GNU 工具链（`x86_64-pc-windows-gnu` + WinLibs `windres`）同时在 CI 中�
 | [docs/DESKTOP_PRIVILEGE_DESIGN.md](docs/DESKTOP_PRIVILEGE_DESIGN.md) | 桌面端最小权限边界、`veyrix-bootstrap` 引导与提权通道设计 |
 | [docs/RECOVERY_HISTORY_CONTRACT.md](docs/RECOVERY_HISTORY_CONTRACT.md) | 14 日 SQLite 恢复历史模型与只读命名管道协议契约 |
 | [docs/V0.4_VALIDATION.md](docs/V0.4_VALIDATION.md) | `v0.4.0-rc.1` 验证矩阵、实机联调证据与待验收清单 |
-| [docs/releases/v0.4.0-rc.1.md](docs/releases/v0.4.0-rc.1.md) | `v0.4.0-rc.1` 候选预发布说明 |
+| [docs/PLUGIN_PLATFORM_V1.md](docs/PLUGIN_PLATFORM_V1.md) | 插件平台当前架构、实施状态与剩余生产门槛 |
+| [docs/PLUGIN_DECOUPLING_PLAN.md](docs/PLUGIN_DECOUPLING_PLAN.md) | 插件与宿主分仓、官方发行位置和执行门禁 |
+| [docs/PLUGIN_MARKET_PROTOCOL.md](docs/PLUGIN_MARKET_PROTOCOL.md) | 签名目录、缓存、下载和停用协议 |
+| [docs/PLUGIN_MIGRATION_RUNBOOK.md](docs/PLUGIN_MIGRATION_RUNBOOK.md) | 旧流量服务和数据库族迁移、验收与回退步骤 |
+| [docs/PLUGIN_RELEASE_RUNBOOK.md](docs/PLUGIN_RELEASE_RUNBOOK.md) | 官方插件候选包、真实验签、Release 和目录发布门禁 |
+| [docs/PLUGIN_RUNTIME_ARCHITECTURE.md](docs/PLUGIN_RUNTIME_ARCHITECTURE.md) | 插件运行时隔离证据和待验收矩阵 |
+| [docs/releases/v0.4.0-rc.2.md](docs/releases/v0.4.0-rc.2.md) | `v0.4.0-rc.2` 候选预发布说明 |
 | [docs/BRAND.md](docs/BRAND.md) | Veyrix 品牌视觉规范与色板定义（`assets/brand/`） |
 
 ---
