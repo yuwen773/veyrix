@@ -53,6 +53,29 @@ strip = true
 panic = "abort"
 
 [workspace]
-members = [".", "crates/veyrix-proto", "desktop/src-tauri"]
-default-members = [".", "crates/veyrix-proto"]
+members = [
+    ".",
+    "crates/veyrix-plugin-catalog",
+    "crates/veyrix-plugin-ipc",
+    "crates/veyrix-plugin-installer",
+    "crates/veyrix-plugin-package",
+    "crates/veyrix-plugin-protocol",
+    "crates/veyrix-plugin-catalog-store",
+    "crates/veyrix-plugin-signature",
+    "crates/veyrix-plugin-worker-spike",
+    "crates/veyrix-proto",
+    "desktop/src-tauri",
+]
+default-members = [
+    ".",
+    "crates/veyrix-plugin-catalog",
+    "crates/veyrix-plugin-ipc",
+    "crates/veyrix-plugin-installer",
+    "crates/veyrix-plugin-package",
+    "crates/veyrix-plugin-protocol",
+    "crates/veyrix-plugin-catalog-store",
+    "crates/veyrix-plugin-signature",
+    "crates/veyrix-plugin-worker-spike",
+    "crates/veyrix-proto",
+]
 resolver = "3"

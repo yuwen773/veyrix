@@ -1,0 +1,27 @@
+[package]
+name = "veyrix-plugin-ipc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde = "1"
+veyrix-plugin-protocol = { version = "=0.1.0", path = "../veyrix-plugin-protocol" }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+serde_json = "1"
