@@ -51,6 +51,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Verify plugin source boundary
+        run: ./.github/scripts/Test-PluginSourceBoundary.ps1
+
       - name: Run Clippy (deny warnings)
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
 
@@ -162,10 +165,3 @@ jobs:
           $coreTarget = Join-Path $env:RUNNER_TEMP 'veyrix-core'
           cargo build --release --locked -p veyrix --target x86_64-pc-windows-msvc --target-dir $coreTarget
           ./desktop/scripts/package-release.ps1 -CorePath (Join-Path $coreTarget 'x86_64-pc-windows-msvc/release/veyrix.exe') -OutputDirectory (Join-Path $env:RUNNER_TEMP 'veyrix-desktop-check')
-      - name: Verify internal plugin market
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          npm run --prefix desktop build -- --mode traffic-lab
-          npm run --prefix desktop check:size
-          cargo test -p veyrix-desktop --locked --features market-lab --all-targets
-          cargo clippy -p veyrix-desktop --locked --features market-lab --all-targets -- -D warnings
