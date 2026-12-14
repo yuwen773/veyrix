@@ -8,7 +8,7 @@ use std::ptr::null_mut;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, Webview};
 use veyrix_proto::{
     ElevatedRequest, ElevatedResultCode, HISTORY_VERSION, HistoryQuery, HistoryRequest,
     ServiceReconnectResult,
@@ -76,14 +76,11 @@ pub async fn reconnect(app: AppHandle) -> ServiceReconnectResult {
 }
 
 #[tauri::command]
-pub async fn apply_guard_change(
-    window: WebviewWindow,
-    request: ElevatedRequest,
-) -> ElevatedResultCode {
-    if window.label() != "main" {
+pub async fn apply_guard_change(webview: Webview, request: ElevatedRequest) -> ElevatedResultCode {
+    if webview.label() != "main" {
         return ElevatedResultCode::InvalidRequest;
     }
-    apply(window.app_handle().clone(), request).await
+    apply(webview.app_handle().clone(), request).await
 }
 
 pub async fn apply(app: AppHandle, request: ElevatedRequest) -> ElevatedResultCode {

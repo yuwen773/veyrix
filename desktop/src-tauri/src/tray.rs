@@ -276,10 +276,22 @@ fn tray_icon(paused: bool, dark: bool) -> tauri::Result<Image<'static>> {
 }
 
 fn show_pause_toast(app: &AppHandle) -> windows::core::Result<ToastNotification> {
+    show_toast(
+        app,
+        "校园网认证已安全暂停。打开 Veyrix 查看处理办法。",
+        "guard-attention",
+    )
+}
+
+fn show_toast(
+    app: &AppHandle,
+    message: &str,
+    event: &'static str,
+) -> windows::core::Result<ToastNotification> {
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>Veyrix</text><text>校园网认证已安全暂停。打开 Veyrix 查看处理办法。</text></binding></visual></toast>"
-    ))?;
+    xml.LoadXml(&HSTRING::from(format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>Veyrix</text><text>{message}</text></binding></visual></toast>"
+    )))?;
     let notification = ToastNotification::CreateToastNotification(&xml)?;
     let handle = app.clone();
     notification.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
@@ -287,7 +299,7 @@ fn show_pause_toast(app: &AppHandle) -> windows::core::Result<ToastNotification>
             let app = handle.clone();
             let _ = handle.run_on_main_thread(move || {
                 if crate::show_window(&app).is_ok() {
-                    let _ = app.emit_to("main", "guard-attention", ());
+                    let _ = app.emit_to("main", event, ());
                 }
             });
             Ok(())

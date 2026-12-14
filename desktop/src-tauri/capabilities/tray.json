@@ -1,0 +1,15 @@
+{
+  "identifier": "tray-local",
+  "description": "Minimal commands used by the tray popover",
+  "webviews": ["tray-menu"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-status",
+    "allow-reconnect",
+    "allow-tray-hide",
+    "allow-tray-open-page",
+    "allow-tray-toggle-guard",
+    "allow-tray-quit"
+  ]
+}

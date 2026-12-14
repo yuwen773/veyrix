@@ -24,5 +24,48 @@ fn main() {
     {
         println!("cargo:rustc-link-arg-bin=veyrix-bootstrap=/DEPENDENTLOADFLAG:0x800");
     }
-    tauri_build::build();
+    let attributes =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "ping",
+            "window_start_dragging",
+            "window_minimize",
+            "window_toggle_maximize",
+            "window_close",
+            "window_is_maximized",
+            "tray_hide",
+            "tray_open_page",
+            "tray_toggle_guard",
+            "tray_quit",
+            "sync_preferences",
+            "status",
+            "wifi_profiles",
+            "history",
+            "diagnose",
+            "recent_logs",
+            "reconnect",
+            "apply_guard_change",
+            "export_diagnostic",
+            "reveal_diagnostic",
+            "tray_autostart",
+            "set_tray_autostart",
+            "desktop_version",
+            "check_desktop_update",
+            "open_project_link",
+            "plugin_bridge_invoke",
+            "plugin_manager_list",
+            "plugin_manager_install_local",
+            "plugin_manager_set_enabled",
+            "plugin_manager_rollback",
+            "plugin_manager_uninstall",
+            "plugin_market_snapshot",
+            "plugin_market_refresh",
+            "plugin_market_install",
+            "plugin_view_open",
+            "plugin_view_bounds",
+            "plugin_view_theme",
+            "plugin_view_close",
+            "plugin_spike_ping",
+            "plugin_spike_finish",
+        ]));
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

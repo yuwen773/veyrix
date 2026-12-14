@@ -7,8 +7,11 @@ publish = false
 default-run = "veyrix-desktop"
 
 [features]
+plugin-catalog-v2 = []
+default = ["plugin-host"]
 csp-spike = []
-market-lab = ["dep:rusqlite", "windows-sys/Win32_Security_Cryptography"]
+plugin-host = ["tauri/unstable"]
+plugin-platform-spike = ["tauri/unstable"]
 trusted-bootstrap = []
 
 [[bin]]
@@ -22,14 +25,21 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
 getrandom = "0.3"
-rusqlite = { version = "0.39", features = ["bundled"], optional = true }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+url = "2"
 veyrix-proto = { path = "../../crates/veyrix-proto" }
+veyrix-plugin-catalog = { path = "../../crates/veyrix-plugin-catalog" }
+veyrix-plugin-catalog-store = { path = "../../crates/veyrix-plugin-catalog-store" }
+veyrix-plugin-ipc = { path = "../../crates/veyrix-plugin-ipc" }
+veyrix-plugin-installer = { path = "../../crates/veyrix-plugin-installer" }
+veyrix-plugin-package = { path = "../../crates/veyrix-plugin-package" }
+veyrix-plugin-protocol = { path = "../../crates/veyrix-plugin-protocol" }
 zeroize = "1"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 
@@ -53,9 +63,6 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[dev-dependencies]
-windows-sys = { version = "0.59", features = [
-    "Win32_Security_Cryptography",
-    "Win32_System_Diagnostics_Etw",
-    "Win32_System_Time",
-] }
+[[example]]
+name = "plugin_webview_spike"
+required-features = ["plugin-platform-spike"]

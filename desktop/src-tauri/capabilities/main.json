@@ -1,12 +1,42 @@
 {
   "identifier": "main-local",
   "description": "Veyrix local window and progress events",
-  "windows": [
-    "main",
-    "tray-menu"
-  ],
+  "webviews": ["main"],
   "permissions": [
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "allow-ping",
+    "allow-window-start-dragging",
+    "allow-window-minimize",
+    "allow-window-toggle-maximize",
+    "allow-window-close",
+    "allow-window-is-maximized",
+    "allow-sync-preferences",
+    "allow-status",
+    "allow-wifi-profiles",
+    "allow-history",
+    "allow-diagnose",
+    "allow-recent-logs",
+    "allow-reconnect",
+    "allow-apply-guard-change",
+    "allow-export-diagnostic",
+    "allow-reveal-diagnostic",
+    "allow-tray-autostart",
+    "allow-set-tray-autostart",
+    "allow-desktop-version",
+    "allow-check-desktop-update",
+    "allow-open-project-link",
+    "allow-plugin-manager-list",
+    "allow-plugin-manager-install-local",
+    "allow-plugin-manager-set-enabled",
+    "allow-plugin-manager-rollback",
+    "allow-plugin-manager-uninstall",
+    "allow-plugin-market-snapshot",
+    "allow-plugin-market-refresh",
+    "allow-plugin-market-install",
+    "allow-plugin-view-open",
+    "allow-plugin-view-bounds",
+    "allow-plugin-view-theme",
+    "allow-plugin-view-close"
   ]
 }

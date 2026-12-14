@@ -1,0 +1,8 @@
+{
+  "identifier": "plugin-host-bridge",
+  "description": "Only the generic host bridge is available to installed plugin WebViews",
+  "webviews": ["veyrix-plugin-*"],
+  "permissions": [
+    "allow-plugin-bridge-invoke"
+  ]
+}

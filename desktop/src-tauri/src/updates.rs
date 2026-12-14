@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, WebviewWindow};
+use tauri::{Manager, Webview};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
@@ -80,8 +80,8 @@ fn latest_update(
         .max_by(|a, b| a.version.cmp_precedence(&b.version))
 }
 
-fn main_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == "main" {
+fn main_webview(webview: &Webview) -> Result<(), String> {
+    if webview.label() == "main" {
         Ok(())
     } else {
         Err("unsupported window".into())
@@ -89,15 +89,15 @@ fn main_window(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn desktop_version(window: WebviewWindow) -> Result<String, String> {
-    main_window(&window)?;
-    Ok(window.package_info().version.to_string())
+pub fn desktop_version(webview: Webview) -> Result<String, String> {
+    main_webview(&webview)?;
+    Ok(webview.app_handle().package_info().version.to_string())
 }
 
 #[tauri::command]
-pub async fn check_desktop_update(window: WebviewWindow) -> Result<Option<DesktopUpdate>, String> {
-    main_window(&window)?;
-    let current = window.package_info().version.clone();
+pub async fn check_desktop_update(webview: Webview) -> Result<Option<DesktopUpdate>, String> {
+    main_webview(&webview)?;
+    let current = webview.app_handle().package_info().version.clone();
     tauri::async_runtime::spawn_blocking(move || {
         fetch_releases().map(|releases| latest_update(&current, releases))
     })
@@ -131,8 +131,8 @@ impl ProjectLink {
 }
 
 #[tauri::command]
-pub fn open_project_link(window: WebviewWindow, link: ProjectLink) -> Result<(), String> {
-    main_window(&window)?;
+pub fn open_project_link(webview: Webview, link: ProjectLink) -> Result<(), String> {
+    main_webview(&webview)?;
     let url: Vec<u16> = link.url()?.encode_utf16().chain([0]).collect();
     let result = unsafe {
         ShellExecuteW(

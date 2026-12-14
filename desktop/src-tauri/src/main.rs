@@ -2,16 +2,24 @@
 
 mod commands;
 mod elevation;
-#[cfg(feature = "market-lab")]
-mod market_lab;
+#[allow(dead_code)]
+mod http_client;
+mod plugin_bridge;
+mod plugin_host;
+mod plugin_lifecycle;
+mod plugin_manager;
+mod plugin_market;
+mod plugin_runtime;
+mod plugin_supervisor;
+mod plugin_webview;
 mod preferences;
 mod tray;
 mod updates;
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, Webview, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window, WindowEvent,
 };
 use veyrix_proto::{ElevatedRequest, ElevatedResultCode};
 
@@ -21,26 +29,50 @@ fn ping() -> &'static str {
 }
 
 #[tauri::command]
-fn window_start_dragging(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("unsupported window".into());
-    }
-    window.start_dragging().map_err(|_| "拖动窗口失败".into())
+#[cfg(feature = "plugin-platform-spike")]
+fn plugin_spike_ping(webview: Webview) -> String {
+    webview.label().to_owned()
 }
 
 #[tauri::command]
-fn window_minimize(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("unsupported window".into());
+#[cfg(feature = "plugin-platform-spike")]
+fn plugin_spike_finish(webview: Webview, passed: bool, detail: String) -> Result<(), String> {
+    if webview.label() != "veyrix-plugin-traffic" {
+        return Err("unexpected plugin webview".into());
     }
-    window.minimize().map_err(|_| "最小化窗口失败".into())
+    eprintln!("plugin spike result: passed={passed}, detail={detail}");
+    webview.app_handle().exit(if passed { 0 } else { 2 });
+    Ok(())
 }
 
 #[tauri::command]
-fn window_toggle_maximize(window: WebviewWindow) -> Result<bool, String> {
-    if window.label() != "main" {
+fn window_start_dragging(webview: Webview) -> Result<(), String> {
+    if webview.label() != "main" {
         return Err("unsupported window".into());
     }
+    webview
+        .window()
+        .start_dragging()
+        .map_err(|_| "拖动窗口失败".into())
+}
+
+#[tauri::command]
+fn window_minimize(webview: Webview) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("unsupported window".into());
+    }
+    webview
+        .window()
+        .minimize()
+        .map_err(|_| "最小化窗口失败".into())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(webview: Webview) -> Result<bool, String> {
+    if webview.label() != "main" {
+        return Err("unsupported window".into());
+    }
+    let window: Window = webview.window();
     let maximized = window.is_maximized().unwrap_or(false);
     if maximized {
         window
@@ -56,16 +88,16 @@ fn window_toggle_maximize(window: WebviewWindow) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn window_close(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
+fn window_close(webview: Webview) -> Result<(), String> {
+    if webview.label() != "main" {
         return Err("unsupported window".into());
     }
-    window.close().map_err(|_| "关闭窗口失败".into())
+    webview.window().close().map_err(|_| "关闭窗口失败".into())
 }
 
 #[tauri::command]
-fn window_is_maximized(window: WebviewWindow) -> bool {
-    window.label() == "main" && window.is_maximized().unwrap_or(false)
+fn window_is_maximized(webview: Webview) -> bool {
+    webview.label() == "main" && webview.window().is_maximized().unwrap_or(false)
 }
 
 #[tauri::command]
@@ -202,6 +234,15 @@ pub fn show_window_on_page(app: &AppHandle, page: Option<&str>) -> tauri::Result
 }
 
 fn main() -> tauri::Result<()> {
+    if std::env::args_os().any(|arg| arg == "--plugin-supervisor") {
+        match plugin_supervisor::run() {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("plugin supervisor failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Err(error) = run() {
         let text = "无法启动 Veyrix 桌面界面。请确认已安装 Microsoft Edge WebView2 Runtime，然后重新打开 Veyrix。";
         let title: Vec<u16> = "Veyrix".encode_utf16().chain(Some(0)).collect();
@@ -220,10 +261,45 @@ fn main() -> tauri::Result<()> {
 }
 
 fn run() -> tauri::Result<()> {
-    let quiet = std::env::args_os().skip(1).any(|arg| arg == "--tray");
-    let app = tauri::Builder::default()
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let quiet = arguments.iter().any(|arg| arg == "--tray");
+    let startup_page = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--page")
+        .and_then(|pair| pair[1].to_str())
+        .map(str::to_owned);
+    let plugin_assets = std::sync::Arc::new(plugin_webview::PluginWebAssets::default());
+    let protocol_assets = plugin_assets.clone();
+    let plugin_runtime = plugin_manager::PluginRuntimeState::open_local();
+    let plugin_market = plugin_market::PluginMarketState::open(plugin_runtime.clone());
+    let builder = tauri::Builder::default()
+        .manage(plugin_assets)
+        .manage(plugin_runtime)
+        .manage(plugin_market)
+        .manage(plugin_bridge::PluginBridgeState::default())
+        .register_uri_scheme_protocol("veyrix-plugin", move |_context, request| {
+            plugin_webview::protocol_response(&protocol_assets, request.uri())
+        });
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             ping,
+            plugin_bridge::plugin_bridge_invoke,
+            plugin_manager::plugin_manager_list,
+            plugin_manager::plugin_manager_install_local,
+            plugin_manager::plugin_manager_set_enabled,
+            plugin_manager::plugin_manager_rollback,
+            plugin_manager::plugin_manager_uninstall,
+            plugin_market::plugin_market_snapshot,
+            plugin_market::plugin_market_refresh,
+            plugin_market::plugin_market_install,
+            plugin_manager::plugin_view_open,
+            plugin_manager::plugin_view_bounds,
+            plugin_manager::plugin_view_theme,
+            plugin_manager::plugin_view_close,
+            #[cfg(feature = "plugin-platform-spike")]
+            plugin_spike_ping,
+            #[cfg(feature = "plugin-platform-spike")]
+            plugin_spike_finish,
             window_start_dragging,
             window_minimize,
             window_toggle_maximize,
@@ -248,29 +324,27 @@ fn run() -> tauri::Result<()> {
             updates::desktop_version,
             updates::check_desktop_update,
             updates::open_project_link,
-            #[cfg(feature = "market-lab")]
-            market_lab::market_catalog,
-            #[cfg(feature = "market-lab")]
-            market_lab::market_installed,
-            #[cfg(feature = "market-lab")]
-            market_lab::market_apply,
-            #[cfg(feature = "market-lab")]
-            market_lab::traffic::traffic_summary,
-            #[cfg(feature = "market-lab")]
-            market_lab::traffic::traffic_hour,
-            #[cfg(feature = "market-lab")]
-            market_lab::traffic::traffic_change,
         ])
         .setup(move |app| {
-            if cfg!(feature = "market-lab") {
-                show_window_on_page(app.handle(), Some("market"))?;
-                return Ok(());
+            if let Err(error) = app
+                .state::<plugin_manager::PluginRuntimeState>()
+                .initialize(
+                    app.state::<plugin_bridge::PluginBridgeState>().inner(),
+                    app.state::<std::sync::Arc<plugin_webview::PluginWebAssets>>()
+                        .inner()
+                        .as_ref(),
+                )
+            {
+                eprintln!("plugin runtime initialization failed: {error}");
             }
+            // Keep the per-user supervisor alive independently of this window.
+            // A second instance exits immediately when another session leads.
+            plugin_supervisor::ensure_running();
             if !cfg!(feature = "csp-spike") {
                 tray::install(app.handle())?;
             }
             if !quiet {
-                show_window(app.handle())?;
+                show_window_on_page(app.handle(), startup_page.as_deref())?;
             }
             Ok(())
         })
