@@ -277,7 +277,7 @@ impl PluginCatalogStore {
         let result = (|| {
             let mut options = OpenOptions::new();
             options.create_new(true).write(true);
-            set_write_through(&mut options);
+            veyrix_fs::set_open_reparse_write_through(&mut options);
             let mut file = options.open(&part_path)?;
             ensure_regular_file(&file.metadata()?)?;
 
@@ -305,8 +305,8 @@ impl PluginCatalogStore {
                 return Err(StoreError::PackageDigestMismatch);
             }
             file.sync_all()?;
-            replace_file(&part_path, &final_path)?;
-            sync_parent_directory(&packages)?;
+            veyrix_fs::replace_file(&part_path, &final_path)?;
+            veyrix_fs::sync_parent_directory(&packages)?;
             Ok(PackageCacheOutcome::Cached)
         })();
         if result.is_err() {
@@ -518,16 +518,16 @@ impl PluginCatalogStore {
             &transaction.join(JOURNAL_FILE),
             &serde_json::to_vec(&journal)?,
         )?;
-        sync_parent_directory(&transaction)?;
+        veyrix_fs::sync_parent_directory(&transaction)?;
 
         let result = (|| {
             for (index, name) in ACTIVE_FILES.iter().enumerate() {
-                replace_file(&staging.join(name), &active.join(name))?;
-                sync_parent_directory(&active)?;
+                veyrix_fs::replace_file(&staging.join(name), &active.join(name))?;
+                veyrix_fs::sync_parent_directory(&active)?;
                 maybe_fail_after_replacement(index)?;
             }
             write_new_file_sync(&transaction.join(COMMIT_FILE), b"{\"schemaVersion\":1}")?;
-            sync_parent_directory(&transaction)?;
+            veyrix_fs::sync_parent_directory(&transaction)?;
             Ok(())
         })();
 
@@ -552,10 +552,7 @@ impl PluginCatalogStore {
             let entry = entry?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_dir()
-                || metadata.file_type().is_symlink()
-                || is_reparse_point(&metadata)
-            {
+            if !metadata.is_dir() || veyrix_fs::is_unsafe_link(&metadata) {
                 return Err(StoreError::UnsafePath);
             }
             ensure_tree_has_no_reparse_points(&path)?;
@@ -868,7 +865,10 @@ fn validate_package_file(
     if metadata.len() != expected_bytes {
         return Err(StoreError::PackageSizeMismatch);
     }
-    let mut file = open_regular_file(path)?;
+    let mut file = veyrix_fs::open_regular(path).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => error.into(),
+        veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => StoreError::UnsafePath,
+    })?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
@@ -915,27 +915,16 @@ fn rollback_transaction(
             remove_file_checked(&destination)?;
         }
     }
-    sync_parent_directory(active)
+    veyrix_fs::sync_parent_directory(active)?;
+    Ok(())
 }
 
 fn read_bounded_file(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>, StoreError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure_regular_file(&metadata)?;
-    if metadata.len() > maximum {
-        return Err(StoreError::Corrupt("catalog cache file is too large"));
-    }
-    let file = open_regular_file(path)?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(maximum.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > maximum {
-        return Err(StoreError::Corrupt("catalog cache file is too large"));
-    }
-    Ok(Some(bytes))
+    veyrix_fs::read_regular_bounded(path, maximum).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => error.into(),
+        veyrix_fs::FsError::UnsafePath => StoreError::UnsafePath,
+        veyrix_fs::FsError::TooLarge => StoreError::Corrupt("catalog cache file is too large"),
+    })
 }
 
 fn read_regular_file(path: &Path, maximum: u64) -> Result<Vec<u8>, StoreError> {
@@ -949,28 +938,17 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         let metadata = fs::symlink_metadata(path)?;
         ensure_regular_file(&metadata)?;
     }
-    let temporary = parent.join(format!(".tmp-{}", unique_nonce()));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        set_write_through(&mut options);
-        let mut file = options.open(&temporary)?;
-        ensure_regular_file(&file.metadata()?)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        replace_file(&temporary, path)?;
-        sync_parent_directory(parent)
-    })();
-    if result.is_err() {
-        let _ = remove_file_checked(&temporary);
-    }
-    result
+    veyrix_fs::atomic_replace(path, bytes).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => error.into(),
+        veyrix_fs::FsError::UnsafePath => StoreError::UnsafePath,
+        veyrix_fs::FsError::TooLarge => StoreError::UnsafePath,
+    })
 }
 
 fn write_new_file_sync(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
-    set_write_through(&mut options);
+    veyrix_fs::set_open_reparse_write_through(&mut options);
     let mut file = options.open(path)?;
     ensure_regular_file(&file.metadata()?)?;
     file.write_all(bytes)?;
@@ -978,31 +956,21 @@ fn write_new_file_sync(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn open_regular_file(path: &Path) -> Result<File, StoreError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    ensure_regular_file(&file.metadata()?)?;
-    Ok(file)
-}
-
 fn ensure_directory(path: &Path) -> Result<(), StoreError> {
+    // 中间祖先组件是 junction 时 create_dir_all 会被重定向到别处，先拒绝。
+    veyrix_fs::ensure_ancestors_not_reparse_points(path).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => StoreError::Io(error),
+        _ => StoreError::UnsafePath,
+    })?;
     if path.exists() {
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+        if !metadata.is_dir() || veyrix_fs::is_unsafe_link(&metadata) {
             return Err(StoreError::UnsafePath);
         }
     } else {
         fs::create_dir_all(path)?;
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+        if !metadata.is_dir() || veyrix_fs::is_unsafe_link(&metadata) {
             return Err(StoreError::UnsafePath);
         }
     }
@@ -1010,27 +978,14 @@ fn ensure_directory(path: &Path) -> Result<(), StoreError> {
 }
 
 fn ensure_regular_file(metadata: &fs::Metadata) -> Result<(), StoreError> {
-    if !metadata.is_file() || metadata.file_type().is_symlink() || is_reparse_point(metadata) {
-        Err(StoreError::UnsafePath)
-    } else {
-        Ok(())
-    }
+    veyrix_fs::ensure_regular_file(metadata).map_err(|_| StoreError::UnsafePath)
 }
 
 fn ensure_tree_has_no_reparse_points(path: &Path) -> Result<(), StoreError> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-            return Err(StoreError::UnsafePath);
-        }
-        if metadata.is_dir() {
-            ensure_tree_has_no_reparse_points(&entry.path())?;
-        } else if !metadata.is_file() {
-            return Err(StoreError::UnsafePath);
-        }
-    }
-    Ok(())
+    veyrix_fs::ensure_tree_has_no_reparse_points(path).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => error.into(),
+        veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => StoreError::UnsafePath,
+    })
 }
 
 fn remove_file_checked(path: &Path) -> Result<(), StoreError> {
@@ -1051,10 +1006,7 @@ fn remove_file_checked(path: &Path) -> Result<(), StoreError> {
 fn remove_tree_checked(path: &Path) -> Result<(), StoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.is_dir()
-                || metadata.file_type().is_symlink()
-                || is_reparse_point(&metadata)
-            {
+            if !metadata.is_dir() || veyrix_fs::is_unsafe_link(&metadata) {
                 return Err(StoreError::UnsafePath);
             }
             ensure_tree_has_no_reparse_points(path)?;
@@ -1069,7 +1021,7 @@ fn remove_tree_checked(path: &Path) -> Result<(), StoreError> {
 fn path_exists(path: &Path) -> Result<bool, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+            if veyrix_fs::is_unsafe_link(&metadata) {
                 return Err(StoreError::UnsafePath);
             }
             Ok(true)
@@ -1138,78 +1090,6 @@ fn maybe_fail_after_replacement(index: usize) -> Result<(), StoreError> {
 
 #[cfg(not(test))]
 fn maybe_fail_after_replacement(_index: usize) -> Result<(), StoreError> {
-    Ok(())
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-fn set_write_through(options: &mut OpenOptions) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
-
-        options.custom_flags(FILE_FLAG_WRITE_THROUGH);
-    }
-}
-
-#[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> Result<(), StoreError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(io::Error::last_os_error().into())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> Result<(), StoreError> {
-    fs::rename(source, destination)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn sync_parent_directory(_path: &Path) -> Result<(), StoreError> {
-    // MoveFileExW with MOVEFILE_WRITE_THROUGH flushes the rename.
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn sync_parent_directory(path: &Path) -> Result<(), StoreError> {
-    OpenOptions::new().read(true).open(path)?.sync_all()?;
     Ok(())
 }
 

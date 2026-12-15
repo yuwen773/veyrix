@@ -20,6 +20,7 @@ sha2 = "0.11"
 socket2 = "0.5"
 toml = "0.8"
 url = "2"
+veyrix-fs = { path = "crates/veyrix-fs" }
 veyrix-proto = { path = "crates/veyrix-proto" }
 windows-service = "0.8"
 zeroize = { version = "1", features = ["derive"] }
@@ -63,6 +64,7 @@ members = [
     "crates/veyrix-plugin-catalog-store",
     "crates/veyrix-plugin-signature",
     "crates/veyrix-plugin-worker-spike",
+    "crates/veyrix-fs",
     "crates/veyrix-proto",
     "desktop/src-tauri",
 ]
@@ -76,6 +78,7 @@ default-members = [
     "crates/veyrix-plugin-catalog-store",
     "crates/veyrix-plugin-signature",
     "crates/veyrix-plugin-worker-spike",
+    "crates/veyrix-fs",
     "crates/veyrix-proto",
 ]
 resolver = "3"

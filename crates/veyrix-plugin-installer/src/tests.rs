@@ -1156,7 +1156,7 @@ fn a_committed_transaction_journal_is_cleared_without_removing_the_new_version()
 #[test]
 fn state_acl_grants_only_the_current_user_and_system() {
     assert_eq!(
-        private_acl("S-1-5-21-1-2-3-1001"),
+        veyrix_fs::private_acl_sddl("S-1-5-21-1-2-3-1001"),
         "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)"
     );
 }

@@ -655,7 +655,7 @@ impl PluginManager {
             write_package_files(&staging, &package)?;
             hook(InstallPhase::FilesStaged)?;
             fs::rename(&staging, &destination)?;
-            sync_parent_directory(&versions_root)?;
+            veyrix_fs::sync_parent_directory(&versions_root)?;
             hook(InstallPhase::VersionRenamed)?;
             let now = unix_millis();
             // A package that starts requesting background execution is a
@@ -835,35 +835,21 @@ impl PluginManager {
     ) -> Result<PluginState, InstallerError> {
         ensure_normal_directory(plugin_root, "plugin directory")?;
         let path = plugin_root.join(STATE_FILE);
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || is_reparse_point(&metadata)
-            || metadata.len() > MAX_STATE_BYTES
-        {
-            return Err(InstallerError::InvalidState(
-                "plugin installation state path is unsafe",
-            ));
-        }
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        options
-            .open(path)?
-            .take(MAX_STATE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(InstallerError::InvalidState(
-                "plugin installation state is too large",
-            ));
-        }
+        let bytes = match veyrix_fs::read_regular_bounded(&path, MAX_STATE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(InstallerError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "plugin installation state is missing",
+                )));
+            }
+            Err(veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge) => {
+                return Err(InstallerError::InvalidState(
+                    "plugin installation state path is unsafe",
+                ));
+            }
+            Err(veyrix_fs::FsError::Io(error)) => return Err(error.into()),
+        };
         let state: PluginState = serde_json::from_slice(&bytes)?;
         state.validate_for(plugin_id, None)?;
         Ok(state)
@@ -887,8 +873,12 @@ impl PluginManager {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
+            // 与 catalog-store 的锁实现对齐：不跟随最终路径的符号链接/重解析点，
+            // 打开后复检句柄确为普通文件，再写私有 ACL。
             options.share_mode(0);
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options.open(path).map_err(|error| {
             if matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
@@ -897,7 +887,9 @@ impl PluginManager {
                 InstallerError::Io(error)
             }
         })?;
-        ensure_private_path(&self.plugin_root(plugin_id).join(LOCK_FILE))?;
+        veyrix_fs::ensure_regular_file(&file.metadata()?).map_err(installer_fs_error)?;
+        veyrix_fs::ensure_private_path(&self.plugin_root(plugin_id).join(LOCK_FILE))
+            .map_err(installer_fs_error)?;
         Ok(file)
     }
 
@@ -950,10 +942,12 @@ impl PluginManager {
                 continue;
             }
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_file() || is_reparse_point(&metadata) {
+            if !metadata.is_file() || veyrix_fs::is_unsafe_link(&metadata) {
                 return Err(InstallerError::UnsafePath);
             }
-            let bytes = fs::read(&path)?;
+            let bytes = veyrix_fs::read_regular_bounded(&path, MAX_STATE_BYTES)
+                .map_err(installer_fs_error)?
+                .ok_or(InstallerError::UnsafePath)?;
             let journal: TransactionJournal = serde_json::from_slice(&bytes)?;
             validate_path_component(&journal.plugin_id)?;
             if journal.schema != TRANSACTION_SCHEMA
@@ -1050,14 +1044,20 @@ fn read_package_file(package_path: &Path) -> Result<Vec<u8>, InstallerError> {
             "plugin package must use the .vxp extension",
         ));
     }
-    let metadata = fs::metadata(package_path)?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ARCHIVE_BYTES as u64 {
+    // 与同 crate 其余读取一致：拒绝跟随符号链接（防 metadata/open 间的 TOCTOU）。
+    let metadata = fs::symlink_metadata(package_path)?;
+    if !metadata.is_file()
+        || veyrix_fs::is_unsafe_link(&metadata)
+        || metadata.len() == 0
+        || metadata.len() > MAX_ARCHIVE_BYTES as u64
+    {
         return Err(InstallerError::InvalidRoot(
             "plugin package file is invalid or too large",
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(package_path)?
+    veyrix_fs::open_regular(package_path)
+        .map_err(installer_fs_error)?
         .take(MAX_ARCHIVE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ARCHIVE_BYTES {
@@ -1086,19 +1086,9 @@ fn write_package_files(root: &Path, package: &VerifiedPackage) -> Result<(), Ins
         }
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-            };
-
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH);
-        }
+        veyrix_fs::set_open_reparse_write_through(&mut options);
         let mut output = options.open(&destination)?;
-        if is_reparse_point(&output.metadata()?) {
-            return Err(InstallerError::UnsafePath);
-        }
+        veyrix_fs::ensure_regular_file(&output.metadata()?).map_err(installer_fs_error)?;
         output.write_all(&file.bytes)?;
         output.sync_all()?;
     }
@@ -1154,7 +1144,7 @@ fn windows_reserved_name(value: &str) -> bool {
 
 fn ensure_normal_directory(path: &Path, label: &str) -> Result<(), InstallerError> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+    if veyrix_fs::ensure_normal_directory(&metadata).is_err() {
         return Err(InstallerError::InvalidState(match label {
             "plugin directory" => "plugin directory is unsafe",
             "installed plugin version" => "installed plugin version path is unsafe",
@@ -1167,7 +1157,7 @@ fn ensure_normal_directory(path: &Path, label: &str) -> Result<(), InstallerErro
 
 fn ensure_regular_file(path: &Path, label: &str) -> Result<(), InstallerError> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+    if veyrix_fs::ensure_regular_file(&metadata).is_err() {
         return Err(InstallerError::InvalidState(match label {
             "installed plugin UI entry" => "installed plugin UI entry is unsafe",
             "installed plugin Worker" => "installed plugin Worker path is unsafe",
@@ -1179,9 +1169,15 @@ fn ensure_regular_file(path: &Path, label: &str) -> Result<(), InstallerError> {
 }
 
 fn ensure_private_directory(path: &Path, label: &str) -> Result<(), InstallerError> {
-    fs::create_dir_all(path)?;
-    ensure_normal_directory(path, label)?;
-    ensure_private_path(path)
+    veyrix_fs::ensure_private_dir(path).map_err(|error| match error {
+        veyrix_fs::FsError::UnsafePath => InstallerError::InvalidState(match label {
+            "plugin directory" => "plugin directory is unsafe",
+            "installed plugin version" => "installed plugin version path is unsafe",
+            "installed plugin UI" => "installed plugin UI path is unsafe",
+            _ => "plugin installation directory is unsafe",
+        }),
+        error => installer_fs_error(error),
+    })
 }
 
 fn path_exists(path: &Path) -> Result<bool, InstallerError> {
@@ -1197,7 +1193,7 @@ fn remove_file_checked(path: &Path) -> Result<(), InstallerError> {
         Ok(metadata) => {
             if !metadata.is_file()
                 || metadata.file_type().is_symlink()
-                || is_reparse_point(&metadata)
+                || veyrix_fs::is_unsafe_link(&metadata)
             {
                 return Err(InstallerError::UnsafePath);
             }
@@ -1240,7 +1236,7 @@ fn remove_tree_checked(path: &Path) -> Result<(), InstallerError> {
         Ok(metadata) => {
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
-                || is_reparse_point(&metadata)
+                || veyrix_fs::is_unsafe_link(&metadata)
             {
                 return Err(InstallerError::UnsafePath);
             }
@@ -1254,19 +1250,7 @@ fn remove_tree_checked(path: &Path) -> Result<(), InstallerError> {
 }
 
 fn ensure_tree_has_no_reparse_points(path: &Path) -> Result<(), InstallerError> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-            return Err(InstallerError::UnsafePath);
-        }
-        if metadata.is_dir() {
-            ensure_tree_has_no_reparse_points(&entry.path())?;
-        } else if !metadata.is_file() {
-            return Err(InstallerError::UnsafePath);
-        }
-    }
-    Ok(())
+    veyrix_fs::ensure_tree_has_no_reparse_points(path).map_err(installer_fs_error)
 }
 
 fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
@@ -1278,36 +1262,20 @@ fn write_atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Installe
     }
     let parent = path.parent().ok_or(InstallerError::UnsafePath)?;
     ensure_private_directory(parent, "plugin state directory")?;
-    if fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink() || is_reparse_point(&metadata))
-    {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| veyrix_fs::is_unsafe_link(&metadata)) {
         return Err(InstallerError::UnsafePath);
     }
-    let temporary = path.with_extension(format!("tmp-{}-{}", std::process::id(), unique_nonce()));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-            };
+    veyrix_fs::atomic_replace_private(path, &bytes).map_err(installer_fs_error)
+}
 
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH);
+fn installer_fs_error(error: veyrix_fs::FsError) -> InstallerError {
+    match error {
+        veyrix_fs::FsError::Io(error) => InstallerError::Io(error),
+        veyrix_fs::FsError::UnsafePath => InstallerError::UnsafePath,
+        veyrix_fs::FsError::TooLarge => {
+            InstallerError::InvalidState("plugin installation state is too large")
         }
-        let mut file = options.open(&temporary)?;
-        ensure_private_path(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        replace_file(&temporary, path)?;
-        sync_parent_directory(parent)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
     }
-    result
 }
 
 fn unix_millis() -> u64 {
@@ -1334,177 +1302,4 @@ fn valid_transaction_id(value: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
     })
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-#[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
-}
-
-#[cfg(windows)]
-fn sync_parent_directory(_path: &Path) -> io::Result<()> {
-    // MoveFileExW with MOVEFILE_WRITE_THROUGH flushes the rename.
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    OpenOptions::new().read(true).open(path)?.sync_all()
-}
-
-#[cfg(windows)]
-fn ensure_private_path(path: &Path) -> Result<(), InstallerError> {
-    use std::{
-        ffi::OsStr,
-        os::windows::{
-            ffi::OsStrExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
-            },
-            DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
-            SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    let mut raw_token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
-    let mut length = 0;
-    unsafe {
-        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut length);
-    }
-    if !(size_of::<TOKEN_USER>() as u32..=64 * 1024).contains(&length) {
-        return Err(InstallerError::InvalidState(
-            "current user token is unavailable",
-        ));
-    }
-    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            length,
-            &mut length,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut sid_text = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut sid_text) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut sid_length = 0;
-    while unsafe { *sid_text.add(sid_length) } != 0 {
-        sid_length += 1;
-    }
-    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_text, sid_length) })
-        .map_err(|_| InstallerError::InvalidState("current user SID is invalid"))?;
-    unsafe {
-        LocalFree(sid_text.cast());
-    }
-
-    let sddl = private_acl(&sid);
-    let wide_sddl = OsStr::new(&sddl)
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut descriptor = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let path = path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let result = unsafe {
-        SetFileSecurityW(
-            path.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
-        )
-    };
-    unsafe {
-        LocalFree(descriptor);
-    }
-    if result == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn private_acl(sid: &str) -> String {
-    format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")
-}
-
-#[cfg(not(windows))]
-fn ensure_private_path(_path: &Path) -> Result<(), InstallerError> {
-    Ok(())
 }

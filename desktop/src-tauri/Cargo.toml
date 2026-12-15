@@ -37,6 +37,7 @@ serde_json = "1"
 sha2 = "0.11"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 url = "2"
+veyrix-fs = { path = "../../crates/veyrix-fs" }
 veyrix-proto = { path = "../../crates/veyrix-proto" }
 veyrix-plugin-catalog = { path = "../../crates/veyrix-plugin-catalog" }
 veyrix-plugin-catalog-store = { path = "../../crates/veyrix-plugin-catalog-store" }

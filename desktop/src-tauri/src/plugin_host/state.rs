@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use veyrix_plugin_ipc::PluginPipeName;
 use veyrix_plugin_protocol::valid_plugin_id;
@@ -267,19 +265,25 @@ impl StateStore {
     pub fn load(&self) -> Result<RuntimeState, StateError> {
         ensure_runtime_directory(&self.definition)?;
         let path = self.definition.state_path();
-        let mut file = open_state_file(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES || is_reparse_point(&metadata) {
-            return Err(StateError::InvalidState("worker state path is unsafe"));
-        }
-        ensure_private_path(self.definition.state_path().as_path())?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        Read::by_ref(&mut file)
-            .take(MAX_STATE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(StateError::InvalidState("worker state is too large"));
-        }
+        let bytes = match veyrix_fs::read_regular_bounded(&path, MAX_STATE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(StateError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "worker state is missing",
+                )));
+            }
+            Err(veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge) => {
+                return Err(StateError::InvalidState("worker state path is unsafe"));
+            }
+            Err(veyrix_fs::FsError::Io(error)) => return Err(error.into()),
+        };
+        veyrix_fs::ensure_private_path(&path).map_err(|error| match error {
+            veyrix_fs::FsError::Io(error) => StateError::Io(error),
+            veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => {
+                StateError::InvalidState("worker runtime directory is unsafe")
+            }
+        })?;
         let state: RuntimeState = serde_json::from_slice(&bytes)?;
         state.validate_shape()?;
         self.validate_ownership(&state)?;
@@ -297,42 +301,27 @@ impl StateStore {
             return Err(StateError::InvalidState("worker state is too large"));
         }
         let destination = self.definition.state_path();
-        if fs::symlink_metadata(&destination).is_ok_and(|metadata| is_reparse_point(&metadata)) {
+        if fs::symlink_metadata(&destination)
+            .is_ok_and(|metadata| veyrix_fs::is_unsafe_link(&metadata))
+        {
             return Err(StateError::InvalidState(
                 "worker state path is a reparse point",
             ));
         }
-        let temporary = destination.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            ensure_private_path(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            replace_file(&temporary, &destination)?;
-            sync_parent_directory(&self.definition.runtime_directory())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        veyrix_fs::atomic_replace_private(&destination, &bytes).map_err(|error| match error {
+            veyrix_fs::FsError::Io(error) => StateError::Io(error),
+            veyrix_fs::FsError::UnsafePath => {
+                StateError::InvalidState("worker state path is a reparse point")
+            }
+            veyrix_fs::FsError::TooLarge => StateError::InvalidState("worker state is too large"),
+        })
     }
 
     pub fn remove(&self) -> Result<(), StateError> {
         ensure_runtime_directory(&self.definition)?;
         let path = self.definition.state_path();
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if is_reparse_point(&metadata) => {
+            Ok(metadata) if veyrix_fs::is_unsafe_link(&metadata) => {
                 return Err(StateError::InvalidState(
                     "worker state path is a reparse point",
                 ));
@@ -372,25 +361,12 @@ fn absolute_regular_file(path: PathBuf) -> Result<PathBuf, StateError> {
         .map_err(|_| StateError::InvalidDefinition("executable path must be absolute"))?;
     let metadata = fs::symlink_metadata(&path)
         .map_err(|_| StateError::InvalidDefinition("executable path is unavailable"))?;
-    if !metadata.is_file() || is_reparse_point(&metadata) {
+    if veyrix_fs::ensure_regular_file(&metadata).is_err() {
         return Err(StateError::InvalidDefinition(
             "executable must be a regular file",
         ));
     }
     Ok(path)
-}
-
-fn open_state_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options.open(path)
 }
 
 fn same_path_ignore_ascii_case(left: &Path, right: &Path) -> bool {
@@ -441,77 +417,6 @@ fn nibble(value: u8) -> Option<u8> {
     }
 }
 
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-#[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
-}
-
-#[cfg(windows)]
-fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    let _ = path;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    OpenOptions::new().read(true).open(path)?.sync_all()
-}
-
-#[cfg(windows)]
-fn ensure_private_directory(path: &Path) -> Result<(), StateError> {
-    fs::create_dir_all(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || is_reparse_point(&metadata) {
-        return Err(StateError::InvalidState(
-            "worker runtime directory is unsafe",
-        ));
-    }
-    ensure_private_path(path)
-}
-
 fn ensure_runtime_directory(definition: &WorkerDefinition) -> Result<(), StateError> {
     fs::create_dir_all(definition.user_data_root())?;
     ensure_normal_directory(definition.user_data_root(), "data root")?;
@@ -521,143 +426,27 @@ fn ensure_runtime_directory(definition: &WorkerDefinition) -> Result<(), StateEr
     ensure_private_directory(&definition.runtime_directory())
 }
 
+fn ensure_private_directory(path: &Path) -> Result<(), StateError> {
+    veyrix_fs::ensure_private_dir(path).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => StateError::Io(error),
+        veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => {
+            StateError::InvalidState("worker runtime directory is unsafe")
+        }
+    })
+}
+
 fn ensure_normal_directory(path: &Path, label: &'static str) -> Result<(), StateError> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || is_reparse_point(&metadata) {
+    if veyrix_fs::ensure_normal_directory(&metadata).is_err() {
         return Err(StateError::InvalidDefinition(label));
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn ensure_private_path(path: &Path) -> Result<(), StateError> {
-    use std::{
-        ffi::OsStr,
-        os::windows::{
-            ffi::OsStrExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
-            },
-            DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
-            SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    let mut token_raw = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token_raw) };
-    let mut token_length = 0;
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            null_mut(),
-            0,
-            &mut token_length,
-        );
-    }
-    if !(size_of::<TOKEN_USER>() as u32..=64 * 1024).contains(&token_length) {
-        return Err(StateError::InvalidState(
-            "current user token is unavailable",
-        ));
-    }
-    let mut storage = vec![0usize; (token_length as usize).div_ceil(size_of::<usize>())];
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            token_length,
-            &mut token_length,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut sid_text = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut sid_text) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut sid_len = 0;
-    while unsafe { *sid_text.add(sid_len) } != 0 {
-        sid_len += 1;
-    }
-    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_text, sid_len) })
-        .map_err(|_| StateError::InvalidState("current user SID is invalid"))?;
-    unsafe {
-        LocalFree(sid_text.cast());
-    }
-
-    let sddl = private_acl(&sid);
-    let wide_sddl = OsStr::new(&sddl)
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut descriptor = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let path = path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let result = unsafe {
-        SetFileSecurityW(
-            path.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
-        )
-    };
-    unsafe {
-        LocalFree(descriptor);
-    }
-    if result == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn private_acl(sid: &str) -> String {
-    format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")
-}
-
-#[cfg(not(windows))]
-fn ensure_private_directory(path: &Path) -> Result<(), StateError> {
-    fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn ensure_private_path(_path: &Path) -> Result<(), StateError> {
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn definition(root: &Path) -> WorkerDefinition {
         WorkerDefinition::new(
@@ -925,14 +714,5 @@ mod tests {
             ))
         ));
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn private_acl_grants_only_current_user_and_system_full_control() {
-        assert_eq!(
-            private_acl("S-1-5-21-1-2-3-1001"),
-            "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)"
-        );
     }
 }
