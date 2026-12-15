@@ -9,16 +9,15 @@
 //! supervised plugin remains enabled.
 
 use crate::{
-    plugin_lifecycle::{self, LifecyclePaths, LifecycleState},
+    plugin_lifecycle::{self, LifecyclePaths, LifecycleState, PluginLifecycle},
     plugin_manager::PluginRuntimeState,
 };
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -41,8 +40,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_RESTARTS: usize = 3;
 const HEALTH_SCHEMA: u16 = 1;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const SUPERVISOR_FLAG: &str = "--plugin-supervisor";
 const DISABLE_ENV: &str = "VEYRIX_PLUGIN_SUPERVISOR_DISABLE";
 const NO_LOGIN_ENV: &str = "VEYRIX_PLUGIN_SUPERVISOR_NO_LOGIN";
@@ -57,15 +54,37 @@ pub fn run() -> Result<(), String> {
     run_loop(&runtime, &host)
 }
 
+const MAX_LIST_FAILURES: u32 = 30;
+
 fn run_loop(runtime: &PluginRuntimeState, host: &Path) -> Result<(), String> {
     let mut managed: HashMap<String, Managed> = HashMap::new();
     let mut leader_misses = 0u32;
+    let mut list_failures = 0u32;
     loop {
         let _ = runtime.refresh_policy_from_cache();
-        let manager = runtime.manager()?;
-        let listing = manager
-            .list_with_errors()
-            .map_err(|error| format!("installed plugin list: {error}"))?;
+        // 安装/更新窗口期列表可能短暂不一致：瞬时错误只记录并退避重试，
+        // 连续失败到上限才退出（避免空闲期无人监督直到桌面重启）。
+        let listing = match runtime.manager().and_then(|manager| {
+            manager
+                .list_with_errors()
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(listing) => {
+                list_failures = 0;
+                listing
+            }
+            Err(error) => {
+                list_failures += 1;
+                eprintln!("[plugin-supervisor] installed plugin list: {error}");
+                if list_failures >= MAX_LIST_FAILURES {
+                    return Err(format!(
+                        "installed plugin list failed {list_failures} times: {error}"
+                    ));
+                }
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+        };
 
         let mut any_eligible = false;
         let mut any_leader = false;
@@ -90,7 +109,7 @@ fn run_loop(runtime: &PluginRuntimeState, host: &Path) -> Result<(), String> {
                             // named for that instance; retire every other lease
                             // before this instance writes its own so the
                             // orphan observes a missing lease and stops.
-                            purge_leases(&LifecyclePaths::new(&plugin.data_directory));
+                            purge_leases(&PluginLifecycle::new(plugin).paths());
                         }
                         Err(_) => continue,
                     }
@@ -101,7 +120,7 @@ fn run_loop(runtime: &PluginRuntimeState, host: &Path) -> Result<(), String> {
                 }
             } else {
                 stop_managed(managed.remove(&plugin.id));
-                if let Err(error) = project_inactive(plugin, restriction) {
+                if let Err(error) = PluginLifecycle::new(plugin).project_inactive(restriction) {
                     eprintln!("[plugin-supervisor] {}: {error}", plugin.id);
                 }
             }
@@ -173,7 +192,7 @@ struct Leader {
 
 impl Leader {
     fn try_acquire(plugin_id: &str) -> Result<Self, String> {
-        let sid = current_user_sid()?;
+        let sid = veyrix_fs::current_user_sid().map_err(|error| error.to_string())?;
         let name = format!(r"Global\Veyrix.Plugin.{sid}.{plugin_id}.supervisor");
         let mut wide = name.encode_utf16().collect::<Vec<_>>();
         wide.push(0);
@@ -233,7 +252,7 @@ fn is_supervised(plugin: &InstalledPlugin) -> bool {
 }
 
 fn supervise_one(entry: &mut Managed, plugin: &InstalledPlugin, host: &Path) -> Result<(), String> {
-    let paths = LifecyclePaths::new(&plugin.data_directory);
+    let paths = PluginLifecycle::new(plugin).paths();
     let lifecycle = match plugin_lifecycle::read(&paths) {
         Ok(Some(file)) => file,
         Ok(None) => {
@@ -317,11 +336,11 @@ fn ensure_child(
         .worker
         .as_deref()
         .ok_or_else(|| format!("{} has no Worker", plugin.id))?;
-    ensure_runnable_image(worker)?;
-    ensure_runnable_image(host)?;
+    crate::plugin_process::ensure_runnable_image(worker, "worker image")?;
+    crate::plugin_process::ensure_runnable_image(host, "host image")?;
     let nonce = format!("{}-{}", std::process::id(), now_unix_ms());
     let lease = lease_path(paths, &nonce);
-    let mut command = Command::new(worker);
+    let mut command = crate::plugin_process::hidden_command(worker);
     command
         .arg("--supervise")
         .arg("--data-root")
@@ -336,11 +355,7 @@ fn ensure_child(
             worker
                 .parent()
                 .ok_or_else(|| "worker path has no parent".to_owned())?,
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        );
     let child = command
         .spawn()
         .map_err(|error| format!("worker could not start: {error}"))?;
@@ -396,40 +411,6 @@ fn purge_leases(paths: &LifecyclePaths) {
     }
 }
 
-/// Project a non-supervised plugin into a safe lifecycle. Updating and
-/// Uninstalling are preserved so an interrupted transaction stays blocked.
-fn project_inactive(
-    plugin: &InstalledPlugin,
-    restriction: Option<&'static str>,
-) -> Result<(), String> {
-    if !plugin
-        .manifest
-        .permissions
-        .contains(&Permission::AppsLaunchKnown)
-    {
-        return Ok(());
-    }
-    let paths = LifecyclePaths::new(&plugin.data_directory);
-    let current = match plugin_lifecycle::read(&paths) {
-        Ok(value) => value,
-        Err(_) => return Ok(()),
-    };
-    if current.as_ref().is_some_and(|file| {
-        matches!(
-            file.state,
-            LifecycleState::Updating | LifecycleState::Uninstalling
-        )
-    }) {
-        return Ok(());
-    }
-    let target = if restriction.is_some() {
-        LifecycleState::Incompatible
-    } else {
-        plugin_lifecycle::state_from_install(plugin.enabled, plugin.paused_at_unix_ms)
-    };
-    plugin_lifecycle::sync_with_install(&paths, &plugin.id, target).map(|_| ())
-}
-
 fn write_heartbeat(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("heartbeat directory: {error}"))?;
@@ -440,9 +421,7 @@ fn write_heartbeat(path: &Path) -> Result<(), String> {
         "updatedAtUnixMs": now_unix_ms(),
     });
     let bytes = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&temporary, &bytes).map_err(|error| format!("heartbeat write: {error}"))?;
-    fs::rename(&temporary, path).map_err(|error| format!("heartbeat replace: {error}"))
+    veyrix_fs::atomic_replace(path, &bytes).map_err(|error| format!("heartbeat write: {error}"))
 }
 
 fn write_health(paths: &LifecyclePaths, code: &str) -> Result<(), String> {
@@ -459,7 +438,7 @@ fn write_health(paths: &LifecyclePaths, code: &str) -> Result<(), String> {
         "updatedAtUnixMs": now_unix_ms(),
     });
     let bytes = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
-    fs::write(&path, bytes).map_err(|error| format!("health write: {error}"))
+    veyrix_fs::atomic_replace(&path, &bytes).map_err(|error| format!("health write: {error}"))
 }
 
 fn clear_health(paths: &LifecyclePaths) {
@@ -469,20 +448,6 @@ fn clear_health(paths: &LifecyclePaths) {
             .join("runtime")
             .join("supervisor-health.json"),
     );
-}
-
-fn ensure_runnable_image(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() {
-        return Err("worker image path must be absolute".into());
-    }
-    let metadata =
-        fs::symlink_metadata(path).map_err(|error| format!("worker image unavailable: {error}"))?;
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err("worker image must be a regular file".into());
-    }
-    Ok(())
 }
 
 /// Register or remove the login entry. A registration failure is reported
@@ -595,61 +560,6 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn current_user_sid() -> Result<String, String> {
-    use std::{
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
-            TokenUser,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    let mut raw = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-        return Err("current user token unavailable".into());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut length = 0u32;
-    unsafe {
-        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut length);
-    }
-    if !(32..=64 * 1024).contains(&length) {
-        return Err("current user token is invalid".into());
-    }
-    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            length,
-            &mut length,
-        )
-    } == 0
-    {
-        return Err("current user token query failed".into());
-    }
-    let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return Err("current user SID could not be formatted".into());
-    }
-    let mut count = 0;
-    while unsafe { *text.add(count) } != 0 {
-        count += 1;
-    }
-    let value = String::from_utf16(unsafe { std::slice::from_raw_parts(text, count) })
-        .map_err(|_| "current user SID is invalid".to_owned());
-    unsafe {
-        LocalFree(text.cast());
-    }
-    value
-}
-
 /// Ensure exactly one supervisor process exists for this user. Called by the
 /// interactive host on startup and after enabling a plugin.
 pub fn ensure_running() {
@@ -659,13 +569,9 @@ pub fn ensure_running() {
     let Ok(host) = std::env::current_exe() else {
         return;
     };
-    let mut command = Command::new(host);
-    command
-        .arg(SUPERVISOR_FLAG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    // 无条件 spawn：多余实例靠 per-plugin leader 互斥在数次轮询后自退，保证单例。
+    let mut command = crate::plugin_process::detached_hidden_command(&host);
+    command.arg(SUPERVISOR_FLAG);
     let _ = command.spawn();
 }
 

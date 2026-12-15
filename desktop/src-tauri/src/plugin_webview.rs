@@ -21,6 +21,8 @@ const MIN_PLUGIN_VIEW_WIDTH: f64 = 240.0;
 const MIN_PLUGIN_VIEW_HEIGHT: f64 = 180.0;
 const MAX_PLUGIN_VIEW_WIDTH: f64 = 16_384.0;
 const MAX_PLUGIN_VIEW_HEIGHT: f64 = 16_384.0;
+/// 位置上限：多屏虚拟桌面量级，超过视为异常 rect 而非真实窗口位置。
+const MAX_PLUGIN_VIEW_POSITION: f64 = 32_767.0;
 
 #[derive(Clone, Debug)]
 pub struct PluginWebviewDefinition {
@@ -71,6 +73,8 @@ impl PluginViewBounds {
             || !self.height.is_finite()
             || self.x < 0.0
             || self.y < 0.0
+            || self.x > MAX_PLUGIN_VIEW_POSITION
+            || self.y > MAX_PLUGIN_VIEW_POSITION
             || !(MIN_PLUGIN_VIEW_WIDTH..=MAX_PLUGIN_VIEW_WIDTH).contains(&self.width)
             || !(MIN_PLUGIN_VIEW_HEIGHT..=MAX_PLUGIN_VIEW_HEIGHT).contains(&self.height)
         {
@@ -201,15 +205,21 @@ impl PluginWebAssets {
         validate_asset_path(relative)?;
         let root = self.root(plugin_id)?;
         let path = root.join(relative);
-        let mut file = fs::File::open(&path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
+        ensure_no_reparse_components(&root, relative)?;
+        let mut file = veyrix_fs::open_regular(&path).map_err(|error| match error {
+            veyrix_fs::FsError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
                 PluginWebviewError::NotFound
-            } else {
-                PluginWebviewError::Io(error)
+            }
+            veyrix_fs::FsError::Io(error) => PluginWebviewError::Io(error),
+            veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => {
+                PluginWebviewError::InvalidPath
             }
         })?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES || is_reparse_point(&metadata) {
+        if !metadata.is_file()
+            || metadata.len() > MAX_ASSET_BYTES
+            || veyrix_fs::is_unsafe_link(&metadata)
+        {
             return Err(PluginWebviewError::InvalidPath);
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -393,10 +403,24 @@ pub fn set_theme(
     Ok(())
 }
 
+/// 逐组件拒绝重解析点：根目录下某中间组件是 junction 时，最终文件 metadata
+/// 看起来仍是普通文件，这一条堵住「先 open 跟随、后校验」的缺口。
+fn ensure_no_reparse_components(root: &Path, relative: &str) -> Result<(), PluginWebviewError> {
+    let mut current = root.to_path_buf();
+    for component in relative.split('/') {
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current).map_err(PluginWebviewError::Io)?;
+        if veyrix_fs::is_unsafe_link(&metadata) {
+            return Err(PluginWebviewError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
 fn checked_directory(path: PathBuf) -> Result<PathBuf, PluginWebviewError> {
     let path = std::path::absolute(path).map_err(|_| PluginWebviewError::InvalidPath)?;
     let metadata = fs::symlink_metadata(&path).map_err(|_| PluginWebviewError::InvalidPath)?;
-    if !metadata.is_dir() || is_reparse_point(&metadata) {
+    if !metadata.is_dir() || veyrix_fs::is_unsafe_link(&metadata) {
         return Err(PluginWebviewError::InvalidPath);
     }
     Ok(path)
@@ -468,19 +492,6 @@ fn is_plugin_navigation(url: &tauri::Url, expected_path: &str) -> bool {
     ) && url.path().starts_with(expected_path)
 }
 
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 #[cfg(test)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -546,6 +557,18 @@ mod tests {
             PluginViewBounds {
                 x: f64::NAN,
                 y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            PluginViewBounds {
+                x: 99_999.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            PluginViewBounds {
+                x: 0.0,
+                y: 40_000.0,
                 width: 800.0,
                 height: 600.0,
             },

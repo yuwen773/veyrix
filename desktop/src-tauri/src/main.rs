@@ -6,9 +6,12 @@ mod elevation;
 mod http_client;
 mod plugin_bridge;
 mod plugin_host;
+mod plugin_issue;
 mod plugin_lifecycle;
 mod plugin_manager;
 mod plugin_market;
+mod plugin_policy;
+mod plugin_process;
 mod plugin_runtime;
 mod plugin_supervisor;
 mod plugin_webview;
@@ -17,11 +20,15 @@ mod tray;
 mod updates;
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, Window, WindowEvent,
 };
 use veyrix_proto::{ElevatedRequest, ElevatedResultCode};
+
+/// 托盘是否安装成功：失败时降级为普通窗口模式（不 prevent_exit），而不是起不来或关不掉。
+static TRAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 fn ping() -> &'static str {
@@ -342,7 +349,12 @@ fn run() -> tauri::Result<()> {
             // A second instance exits immediately when another session leads.
             plugin_supervisor::ensure_running();
             if !cfg!(feature = "csp-spike") {
-                tray::install(app.handle())?;
+                match tray::install(app.handle()) {
+                    Ok(()) => TRAY_INSTALLED.store(true, Ordering::Relaxed),
+                    Err(error) => {
+                        eprintln!("tray install failed, continuing without tray: {error}")
+                    }
+                }
             }
             if !quiet {
                 show_window_on_page(app.handle(), startup_page.as_deref())?;
@@ -354,6 +366,7 @@ fn run() -> tauri::Result<()> {
         if let RunEvent::ExitRequested {
             code: None, api, ..
         } = event
+            && TRAY_INSTALLED.load(Ordering::Relaxed)
         {
             api.prevent_exit();
         }

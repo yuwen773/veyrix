@@ -1,9 +1,13 @@
 use crate::{
     http_client::{self, HttpPolicy},
     plugin_bridge::PluginBridgeState,
-    plugin_manager::{
-        self, CatalogSecurityFloor, PluginRuntimeState, PluginSnapshot, disable_for_policy,
-        host_context, local_plugin_cache_root, policy_restriction, verify_cached_catalog,
+    plugin_issue,
+    plugin_manager::{self, PluginRuntimeState, PluginSnapshot, disable_for_policy, host_context},
+    plugin_policy::{
+        CatalogSecurityFloor, catalog_cache_was_initialized, check_catalog_schema,
+        load_catalog_security_floor, local_plugin_cache_root, mark_catalog_initialized,
+        policy_restriction, record_catalog_security_floor, require_legacy_restrictions,
+        unix_seconds, validate_policy_snapshot, verify_cached_catalog,
     },
     plugin_webview::PluginWebAssets,
 };
@@ -26,6 +30,7 @@ use veyrix_plugin_catalog::{
 };
 use veyrix_plugin_catalog_store::{CachedCatalog, PluginCatalogStore, PolicySnapshot, StoreError};
 use veyrix_plugin_package::{MAX_ARCHIVE_BYTES, Permission, TrustKey, VerifiedPackage};
+use veyrix_proto::PluginIssue;
 
 #[cfg(feature = "plugin-catalog-v2")]
 const DEFAULT_CATALOG_BASE_URL: &str =
@@ -112,7 +117,7 @@ pub struct PluginMarketSnapshot {
     expires_at_unix_ms: u64,
     checked_at_unix_ms: u64,
     packages: Vec<PluginMarketPackage>,
-    errors: Vec<String>,
+    errors: Vec<PluginIssue>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -186,7 +191,7 @@ impl PluginMarketState {
                         let mut errors = self.enforce_runtime_policy(webview, bridge, assets);
                         errors.insert(
                             0,
-                            format!("plugin catalog policy could not be published: {error}"),
+                            PluginIssue::with_detail("plugin_catalog_policy_publish_failed", error),
                         );
                         self.cached_snapshot(&cached, "unavailable", errors)
                     }
@@ -199,22 +204,28 @@ impl PluginMarketState {
                         let mut errors = self.enforce_runtime_policy(webview, bridge, assets);
                         errors.insert(
                             0,
-                            format!(
-                                "plugin catalog policy could not be published after persistence failure: {publish_error}"
+                            PluginIssue::with_detail(
+                                "plugin_catalog_policy_publish_failed",
+                                publish_error,
                             ),
                         );
                         errors
                     }
                 };
-                errors.insert(0, error);
+                errors.insert(0, plugin_issue::from_message(&error));
                 unavailable_with_errors(errors)
             }
             Err(error) => match self.load_cached() {
-                Ok(Some(cached)) => self.cached_snapshot(&cached, "offline", vec![error]),
+                Ok(Some(cached)) => self.cached_snapshot(
+                    &cached,
+                    "offline",
+                    vec![plugin_issue::from_message(&error)],
+                ),
                 Ok(None) => unavailable_with_error(error),
-                Err(cache_error) => unavailable_with_error(format!(
-                    "{error}; trusted cache is also unavailable: {cache_error}"
-                )),
+                Err(cache_error) => unavailable_with_errors(vec![
+                    plugin_issue::from_message(&error),
+                    plugin_issue::from_message(&cache_error),
+                ]),
             },
         }
     }
@@ -238,11 +249,11 @@ impl PluginMarketState {
         let cached_checkpoint = self
             .load_cached()
             .map(|cached| cached.map(|cached| cached.checkpoint().clone()));
-        let security_floor = plugin_manager::load_catalog_security_floor()?;
+        let security_floor = load_catalog_security_floor()?;
         let recovery = catalog_recovery_mode(
             cached_checkpoint,
             security_floor.clone(),
-            plugin_manager::catalog_cache_was_initialized()?,
+            catalog_cache_was_initialized()?,
         )?;
         let catalog_json = self.fetch_catalog_document("catalog.json")?;
         let catalog_sig = self.fetch_catalog_document("catalog.sig")?;
@@ -252,19 +263,18 @@ impl PluginMarketState {
             &keys,
             recovery.checkpoint(),
             CatalogChannel::Stable,
-            plugin_manager::unix_seconds(),
+            unix_seconds(),
         )
         .map_err(|error| format!("plugin catalog verification failed: {}", error.code()))?;
-        plugin_manager::check_catalog_schema(&verified)?;
+        check_catalog_schema(&verified)?;
         let checkpoint = verified.checkpoint();
         let mut policy = PolicySnapshot::from_verified_catalog(&verified);
-        plugin_manager::validate_policy_snapshot(&policy, verified.plugins())?;
+        validate_policy_snapshot(&policy, verified.plugins())?;
         if let Some(floor) = &security_floor {
             floor.merge_policy(&mut policy);
         }
-        plugin_manager::require_legacy_restrictions(&mut policy)?;
-        let floor_error =
-            plugin_manager::record_catalog_security_floor(&checkpoint, &policy.plugins).err();
+        require_legacy_restrictions(&mut policy)?;
+        let floor_error = record_catalog_security_floor(&checkpoint, &policy.plugins).err();
         let store = match self.store() {
             Ok(store) => store,
             Err(error) => {
@@ -293,7 +303,7 @@ impl PluginMarketState {
             return Ok(CatalogFetchOutcome::PolicyOnly { policy, error });
         }
         match self.verified_cached(&keys) {
-            Ok((cached, _verified, policy)) => match plugin_manager::mark_catalog_initialized() {
+            Ok((cached, _verified, policy)) => match mark_catalog_initialized() {
                 Ok(()) => Ok(CatalogFetchOutcome::Persisted { cached, policy }),
                 Err(error) => Ok(CatalogFetchOutcome::PolicyOnly { policy, error }),
             },
@@ -326,17 +336,20 @@ impl PluginMarketState {
         &self,
         cached: &CachedCatalog,
         freshness: &str,
-        mut errors: Vec<String>,
+        mut errors: Vec<PluginIssue>,
     ) -> PluginMarketSnapshot {
         let keys = self.runtime.trust_keys();
         let verified = match verify_cached_catalog(cached, &keys) {
             Ok((catalog, _policy)) => catalog,
             Err(error) => {
-                errors.push(format!("plugin catalog cache failed verification: {error}"));
+                errors.push(PluginIssue::with_detail(
+                    "plugin_catalog_cache_verification_failed",
+                    error,
+                ));
                 return unavailable_with_errors(errors);
             }
         };
-        let now = plugin_manager::unix_seconds();
+        let now = unix_seconds();
         let expired = verified.is_expired(now);
         let selection = SelectionContext {
             host: host_context().version,
@@ -377,19 +390,23 @@ impl PluginMarketState {
         webview: &Webview,
         bridge: &PluginBridgeState,
         assets: &PluginWebAssets,
-    ) -> Vec<String> {
+    ) -> Vec<PluginIssue> {
         let listing = match self.runtime.snapshot() {
             Ok(snapshot) => snapshot,
-            Err(error) => return vec![error],
+            Err(error) => return vec![plugin_issue::from_message(&error)],
         };
         let policy = self.runtime.policy();
         let mut errors = Vec::new();
         if let Err(error) = &policy {
-            errors.push(error.clone());
+            errors.push(plugin_issue::from_message(error));
         }
         for plugin in listing.plugins {
             let Ok(version) = Version::parse(&plugin.version) else {
-                errors.push(format!("{}: installed version is invalid", plugin.id));
+                errors.push(PluginIssue::for_plugin(
+                    &plugin.id,
+                    "plugin_installed_version_invalid",
+                    None,
+                ));
                 continue;
             };
             let restriction = match &policy {
@@ -400,7 +417,7 @@ impl PluginMarketState {
                 && let Err(error) =
                     disable_for_policy(webview, &self.runtime, bridge, assets, &plugin.id)
             {
-                errors.push(format!("{}: {code}; {error}", plugin.id));
+                errors.push(PluginIssue::for_plugin(&plugin.id, code, Some(error)));
             }
         }
         errors
@@ -430,7 +447,7 @@ impl PluginMarketState {
                 &host_context().version,
                 host_context().protocol,
                 host_context().architecture,
-                plugin_manager::unix_seconds(),
+                unix_seconds(),
             )
             .map_err(|error| error.code().to_string())?
             .clone();
@@ -449,7 +466,7 @@ impl PluginMarketState {
                 &host_context().version,
                 host_context().protocol,
                 host_context().architecture,
-                plugin_manager::unix_seconds(),
+                unix_seconds(),
             )
             .map_err(|error| error.code().to_string())?;
         if current.checkpoint() != cached.checkpoint()
@@ -630,7 +647,7 @@ fn quarantine_catalog_checkpoint(store: &PluginCatalogStore) -> Result<(), Strin
     let quarantine = directory.join(format!(
         "checkpoint.recovery-{}-{}-{sequence}.json",
         std::process::id(),
-        plugin_manager::unix_seconds()
+        unix_seconds()
     ));
     match fs::rename(&checkpoint, &quarantine) {
         Ok(()) => Ok(()),
@@ -701,21 +718,21 @@ fn catalog_base_url() -> String {
 }
 
 fn unavailable_with_error(error: String) -> PluginMarketSnapshot {
-    unavailable_with_errors(vec![error])
+    unavailable_with_errors(vec![plugin_issue::from_message(&error)])
 }
 
 fn unavailable_snapshot(code: &str) -> PluginMarketSnapshot {
-    unavailable_with_errors(vec![code.into()])
+    unavailable_with_errors(vec![PluginIssue::code(code)])
 }
 
-fn unavailable_with_errors(errors: Vec<String>) -> PluginMarketSnapshot {
+fn unavailable_with_errors(errors: Vec<PluginIssue>) -> PluginMarketSnapshot {
     PluginMarketSnapshot {
         channel: "stable".into(),
         freshness: "unavailable".into(),
         sequence: 0,
         issued_at_unix_ms: 0,
         expires_at_unix_ms: 0,
-        checked_at_unix_ms: plugin_manager::unix_seconds().saturating_mul(1_000),
+        checked_at_unix_ms: unix_seconds().saturating_mul(1_000),
         packages: Vec::new(),
         errors,
     }
@@ -732,14 +749,18 @@ struct TemporaryDownload {
 
 impl TemporaryDownload {
     fn new() -> Result<Self, String> {
-        let directory = std::env::temp_dir().join("Veyrix").join("PluginDownloads");
-        fs::create_dir_all(&directory)
+        // 下载临时文件放到本机私有插件缓存根下（与 floor 同 ACL），不用共享
+        // %TEMP% 可预测路径，避免预植 junction 重定向与同名目录占用。
+        let directory = local_plugin_cache_root()
+            .map_err(|error| format!("plugin download directory is unavailable: {error}"))?
+            .join("Downloads");
+        veyrix_fs::ensure_private_dir(&directory)
             .map_err(|error| format!("plugin download directory is unavailable: {error}"))?;
         let sequence = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(
             "{}-{}-{sequence}.vxp.part",
             std::process::id(),
-            plugin_manager::unix_seconds()
+            unix_seconds()
         ));
         let mut options = OpenOptions::new();
         options.create_new(true).write(true).read(true);

@@ -7,11 +7,13 @@ use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 
 use anyhow::{Context, Result, ensure};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, Webview};
 use veyrix_proto::{
-    ElevatedRequest, ElevatedResultCode, HISTORY_VERSION, HistoryQuery, HistoryRequest,
-    ServiceReconnectResult,
+    DiagnoseReply, ElevatedRequest, ElevatedResultCode, HISTORY_VERSION, HistoryQuery,
+    HistoryRequest, HistoryResponse, JsonEnvelope, LogsReply, ServiceReconnectResult, StatusReply,
+    WifiListReply,
 };
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -32,28 +34,29 @@ const FOLDERID_DESKTOP: GUID = GUID {
 };
 
 #[tauri::command]
-pub async fn status(app: AppHandle) -> Result<Value, String> {
-    call(app, vec!["status".into(), "--json".into()], None).await
+pub async fn status(app: AppHandle) -> Result<JsonEnvelope<StatusReply>, String> {
+    call_typed(app, vec!["status".into(), "--json".into()], None).await
 }
 
 #[tauri::command]
-pub async fn wifi_profiles(app: AppHandle) -> Result<Value, String> {
-    call(app, vec!["wifi".into(), "--json".into()], None).await
+pub async fn wifi_profiles(app: AppHandle) -> Result<JsonEnvelope<WifiListReply>, String> {
+    call_typed(app, vec!["wifi".into(), "--json".into()], None).await
 }
 
 #[tauri::command]
-pub async fn history(app: AppHandle, query: HistoryQuery) -> Result<Value, String> {
+pub async fn history(app: AppHandle, query: HistoryQuery) -> Result<HistoryResponse, String> {
     let input = serde_json::to_vec(&HistoryRequest {
         version: HISTORY_VERSION,
         query,
     })
     .map_err(|_| "历史查询无效".to_string())?;
-    call(app, vec!["__history-ipc".into()], Some(input)).await
+    let value = call(app, vec!["__history-ipc".into()], Some(input)).await?;
+    serde_json::from_value(value).map_err(|_| "历史查询响应无效".to_string())
 }
 
 #[tauri::command]
-pub async fn recent_logs(app: AppHandle) -> Result<Value, String> {
-    call(
+pub async fn recent_logs(app: AppHandle) -> Result<JsonEnvelope<LogsReply>, String> {
+    call_typed(
         app,
         vec!["logs".into(), "--json".into(), "-n".into(), "20".into()],
         None,
@@ -62,17 +65,15 @@ pub async fn recent_logs(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn diagnose(app: AppHandle) -> Result<Value, String> {
-    call(app, vec!["diagnose".into(), "--json".into()], None).await
+pub async fn diagnose(app: AppHandle) -> Result<JsonEnvelope<DiagnoseReply>, String> {
+    call_typed(app, vec!["diagnose".into(), "--json".into()], None).await
 }
 
 #[tauri::command]
-pub async fn reconnect(app: AppHandle) -> ServiceReconnectResult {
-    call(app, vec!["__service-reconnect".into()], None)
-        .await
-        .ok()
-        .and_then(|result| serde_json::from_value(result).ok())
-        .unwrap_or(ServiceReconnectResult::Unavailable)
+pub async fn reconnect(app: AppHandle) -> Result<ServiceReconnectResult, String> {
+    // 核心不可用/查询失败与服务自身返回 Unavailable 分开上报，不再一律吞成 Unavailable。
+    let value = call(app, vec!["__service-reconnect".into()], None).await?;
+    serde_json::from_value(value).map_err(|_| "重连响应无效".to_string())
 }
 
 #[tauri::command]
@@ -102,6 +103,15 @@ async fn call(app: AppHandle, args: Vec<String>, input: Option<Vec<u8>>) -> Resu
         .await
         .map_err(|_| "Veyrix 查询已中断".to_string())?
         .map_err(|_| "Veyrix 查询失败".to_string())
+}
+
+async fn call_typed<T: DeserializeOwned>(
+    app: AppHandle,
+    args: Vec<String>,
+    input: Option<Vec<u8>>,
+) -> Result<JsonEnvelope<T>, String> {
+    let value = call(app, args, input).await?;
+    serde_json::from_value(value).map_err(|_| "Veyrix 查询失败".to_string())
 }
 
 fn core_path(app: &AppHandle) -> Result<PathBuf> {
@@ -147,7 +157,27 @@ fn query_core(path: &Path, args: &[String], input: Option<Vec<u8>>) -> Result<Va
         output.stdout.len() <= MAX_COMMAND_OUTPUT,
         "core response exceeds expected size"
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(value) => {
+            // JSON 模式错误时核心以非零码退出并打印 ok:false 信封：信封交给上层按 typed 错误处理；
+            // 非零码且不是这种信封，视为核心崩溃/半截输出，明确报退出码而非含糊的解析失败。
+            let error_envelope = value.get("ok").and_then(Value::as_bool) == Some(false);
+            ensure!(
+                output.status.success() || error_envelope,
+                "core exited with code {:?}",
+                output.status.code()
+            );
+            Ok(value)
+        }
+        Err(error) => {
+            ensure!(
+                output.status.success(),
+                "core exited with code {:?} without a valid response",
+                output.status.code()
+            );
+            Err(error.into())
+        }
+    }
 }
 
 /// 导出位置由程序决定：桌面上的一个带时间戳的文件，不会覆盖任何东西。
@@ -161,7 +191,7 @@ pub async fn export_diagnostic(app: AppHandle) -> Result<String, String> {
         .into_os_string()
         .into_string()
         .map_err(|_| "桌面路径包含无效字符".to_string())?;
-    let result = call(
+    let envelope = call_typed::<DiagnoseReply>(
         app,
         vec![
             "diagnose".into(),
@@ -172,10 +202,16 @@ pub async fn export_diagnostic(app: AppHandle) -> Result<String, String> {
         None,
     )
     .await?;
-    if result.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err("诊断包导出失败".into());
+    if !envelope.ok {
+        return Err(envelope
+            .error
+            .map(|error| error.message)
+            .unwrap_or_else(|| "诊断包导出失败".to_string()));
     }
-    Ok(path)
+    Ok(envelope
+        .data
+        .and_then(|reply| reply.exported_path)
+        .unwrap_or(path))
 }
 
 /// 只接受本程序刚导出的那种文件：直接位于桌面、文件名符合诊断包命名。

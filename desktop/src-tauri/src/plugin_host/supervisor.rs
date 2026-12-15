@@ -4,13 +4,10 @@ use super::state::{
 use crate::plugin_bridge::PluginRouter;
 use serde_json::Value;
 use std::{
-    fs, io,
-    os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
-    },
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,9 +22,8 @@ use veyrix_plugin_protocol::{
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{
-        CREATE_NO_WINDOW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-        WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     },
 };
 
@@ -380,13 +376,15 @@ impl WorkerSupervisor {
 }
 
 fn spawn_worker(definition: &WorkerDefinition, nonce: [u8; 16]) -> Result<Child, WorkerError> {
-    ensure_runnable_image(definition.worker_image(), "worker image")?;
-    ensure_runnable_image(definition.host_image(), "host image")?;
+    crate::plugin_process::ensure_runnable_image(definition.worker_image(), "worker image")
+        .map_err(worker_image_error)?;
+    crate::plugin_process::ensure_runnable_image(definition.host_image(), "host image")
+        .map_err(worker_image_error)?;
     let nonce = nonce
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let mut command = Command::new(definition.worker_image());
+    let mut command = crate::plugin_process::hidden_command(definition.worker_image());
     command
         .arg("--data-root")
         .arg(definition.user_data_root())
@@ -401,11 +399,7 @@ fn spawn_worker(definition: &WorkerDefinition, nonce: [u8; 16]) -> Result<Child,
                 .worker_image()
                 .parent()
                 .ok_or_else(|| WorkerError::Spawn(io::Error::other("worker path has no parent")))?,
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        );
     command.spawn().map_err(WorkerError::Spawn)
 }
 
@@ -668,29 +662,8 @@ fn terminate_verified(state: &RuntimeState) -> Result<(), WorkerError> {
     Ok(())
 }
 
-fn ensure_runnable_image(path: &Path, label: &'static str) -> Result<(), WorkerError> {
-    if !path.is_absolute() {
-        return Err(WorkerError::Process(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} path must be absolute"),
-        )));
-    }
-    let metadata = fs::symlink_metadata(path).map_err(WorkerError::Process)?;
-    #[cfg(windows)]
-    let is_reparse = {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
-    #[cfg(not(windows))]
-    let is_reparse = metadata.file_type().is_symlink();
-    if !metadata.is_file() || is_reparse {
-        return Err(WorkerError::Process(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} must be a regular file"),
-        )));
-    }
-    Ok(())
+fn worker_image_error(message: String) -> WorkerError {
+    WorkerError::Process(io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
 fn stop_child(child: &mut Child) {
