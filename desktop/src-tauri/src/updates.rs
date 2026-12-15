@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, Webview};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -98,13 +98,11 @@ pub fn desktop_version(webview: Webview) -> Result<String, String> {
 pub async fn check_desktop_update(webview: Webview) -> Result<Option<DesktopUpdate>, String> {
     main_webview(&webview)?;
     let current = webview.app_handle().package_info().version.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        fetch_releases().map(|releases| latest_update(&current, releases))
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| CHECK_ERROR.into())
+    tauri::async_runtime::spawn_blocking(move || check_update(&current))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| CHECK_ERROR.into())
 }
 
 #[derive(Deserialize)]
@@ -177,8 +175,27 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
-fn fetch_releases() -> io::Result<Vec<Release>> {
-    let deadline = Instant::now() + Duration::from_secs(12);
+/// 从 `/releases/latest` 的 Location 头解析 tag（`/releases/tag/vX.Y.Z`）。
+fn tag_from_location(location: &str) -> Option<String> {
+    let rest = location.split("/releases/tag/").nth(1)?;
+    let tag = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if tag.is_empty() || tag_version(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// 连接与其所属会话须同时存活：会话句柄先释放会让连接句柄失效。
+struct GithubConnection {
+    _session: HttpHandle,
+    handle: HttpHandle,
+}
+
+fn github_connection(host: &str) -> io::Result<GithubConnection> {
     let session = HttpHandle::new(unsafe {
         WinHttpOpen(
             w!("Veyrix Desktop"),
@@ -188,7 +205,170 @@ fn fetch_releases() -> io::Result<Vec<Release>> {
             0,
         )
     })?;
-    check(unsafe { WinHttpSetTimeouts(session.0, 3000, 3000, 3000, 3000) })?;
+    check(unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) })?;
+    let host_wide: Vec<u16> = host.encode_utf16().chain([0]).collect();
+    let handle = HttpHandle::new(unsafe { WinHttpConnect(session.0, host_wide.as_ptr(), 443, 0) })?;
+    Ok(GithubConnection {
+        _session: session,
+        handle,
+    })
+}
+
+/// 打开不自动跟随重定向的请求（重定向本身就是所需信号，见 fetch_latest_tag）。
+fn open_unredirected(
+    connection: &HttpHandle,
+    method: &str,
+    path: &[u16],
+    deadline: Instant,
+) -> io::Result<HttpHandle> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let method_wide: Vec<u16> = method.encode_utf16().chain([0]).collect();
+    let request = HttpHandle::new(unsafe {
+        WinHttpOpenRequest(
+            connection.0,
+            method_wide.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    })?;
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    check(unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&raw const redirect_policy).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    Ok(request)
+}
+
+fn read_status_and_location(request: &HttpHandle) -> (u32, Option<String>) {
+    let mut status = 0u32;
+    let mut status_size = size_of::<u32>() as u32;
+    if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&raw mut status).cast(),
+            &mut status_size,
+            null_mut(),
+        )
+    } == 0
+    {
+        return (0, None);
+    }
+    let mut buffer = vec![0u16; 8192];
+    let mut size = (buffer.len() * size_of::<u16>()) as u32;
+    let location = if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            null_mut(),
+        )
+    } != 0
+    {
+        let used = (size as usize / size_of::<u16>()).min(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..used]);
+        text.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("location")
+                .then(|| value.trim().to_string())
+        })
+    } else {
+        None
+    };
+    (status, location)
+}
+
+/// 走普通网页端点取最新稳定版 tag，避开未认证 API 的共享出口限流（403）。
+fn fetch_latest_tag(connection: &HttpHandle, deadline: Instant) -> io::Result<Option<String>> {
+    let path: Vec<u16> = "/yuwen773/veyrix/releases/latest"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let request = open_unredirected(connection, "GET", &path, deadline)?;
+    check(unsafe { WinHttpSendRequest(request.0, null(), 0, null_mut(), 0, 0, 0) })?;
+    check(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
+    let (status, location) = read_status_and_location(&request);
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(Error::other("latest release endpoint did not redirect"));
+    }
+    Ok(location.as_deref().and_then(tag_from_location))
+}
+
+/// HEAD 校验 Release 资产是否存在：存在时 GitHub 以重定向到签名 URL 响应。
+fn asset_exists(connection: &HttpHandle, tag: &str, name: &str, deadline: Instant) -> bool {
+    let path: Vec<u16> = format!("/yuwen773/veyrix/releases/download/{tag}/{name}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let Ok(request) = open_unredirected(connection, "HEAD", &path, deadline) else {
+        return false;
+    };
+    if unsafe { WinHttpSendRequest(request.0, null(), 0, null_mut(), 0, 0, 0) } == 0
+        || unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0
+    {
+        return false;
+    }
+    matches!(
+        read_status_and_location(&request).0,
+        200 | 301 | 302 | 303 | 307 | 308
+    )
+}
+
+fn check_update(current: &Version) -> io::Result<Option<DesktopUpdate>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // 稳定通道优先走网页端点（不受 API 配额限制）；预发布通道再回退 Releases API。
+    if let Ok(connection) = github_connection("github.com")
+        && let Ok(Some(tag)) = fetch_latest_tag(&connection.handle, deadline)
+        && let Some(version) = tag_version(&tag)
+    {
+        if version.cmp_precedence(current).is_gt() {
+            let installer = format!("Veyrix_{version}_x64-setup.exe");
+            if asset_exists(&connection.handle, &tag, &installer, deadline)
+                || asset_exists(
+                    &connection.handle,
+                    &tag,
+                    "veyrix-desktop-portable-x64.zip",
+                    deadline,
+                )
+            {
+                return Ok(Some(DesktopUpdate {
+                    tag,
+                    version,
+                    prerelease: false,
+                }));
+            }
+            // 资产尚未上传完整时回退 API 列表，沿用其过滤规则再找候选。
+        } else if current.pre.is_empty() {
+            // 稳定通道且最新稳定版不高于当前版本：已是最新（API 列表也不会更高）。
+            return Ok(None);
+        }
+    }
+    fetch_releases(deadline).map(|releases| latest_update(current, releases))
+}
+
+fn fetch_releases(deadline: Instant) -> io::Result<Vec<Release>> {
+    let session = HttpHandle::new(unsafe {
+        WinHttpOpen(
+            w!("Veyrix Desktop"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    })?;
+    check(unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) })?;
     let connection =
         HttpHandle::new(unsafe { WinHttpConnect(session.0, w!("api.github.com"), 443, 0) })?;
     let mut releases = Vec::new();
@@ -335,6 +515,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(promoted.tag, "v0.4.0");
+    }
+
+    #[test]
+    fn latest_redirect_location_yields_only_release_tags() {
+        assert_eq!(
+            tag_from_location("https://github.com/yuwen773/veyrix/releases/tag/v0.4.1").as_deref(),
+            Some("v0.4.1")
+        );
+        assert_eq!(
+            tag_from_location("/yuwen773/veyrix/releases/tag/v0.5.0-rc.1?expanded=true").as_deref(),
+            Some("v0.5.0-rc.1")
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/yuwen773/veyrix/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/yuwen773/veyrix/releases/tag/not-a-version"),
+            None
+        );
+        assert_eq!(tag_from_location(""), None);
     }
 
     #[test]
