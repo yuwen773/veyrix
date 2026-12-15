@@ -1,4 +1,5 @@
 /target/
+.claude/
 *.tmp
 *.log
 *.dpapi
