@@ -34,8 +34,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use zeroize::Zeroizing;
 
 use native::{
-    CORE_EXE, MAX_FRAME, SecurityDescriptor, check, handle, open_binary, read_message, verify_peer,
-    wide, write_message,
+    CORE_EXE, MAX_FRAME, SecurityDescriptor, check, handle, normalize_local_path, open_binary,
+    read_message, verify_peer, wide, write_message,
 };
 
 pub fn submit(
@@ -66,6 +66,7 @@ fn run(
     getrandom::fill(&mut nonce)
         .map_err(|_| anyhow::anyhow!("cannot generate elevation session"))?;
     let id = format!("{:032x}", u128::from_be_bytes(nonce));
+    let resource_directory = normalize_local_path(resource_directory);
     let directory = resource_directory.join("payload");
     let bootstrap = directory.join(BOOTSTRAP_EXE);
     let bootstrap_pin = open_binary(&bootstrap, option_env!("VEYRIX_BOOTSTRAP_SHA256"))?;
@@ -110,13 +111,14 @@ fn accept(pipe: &OwnedHandle, process: &OwnedHandle) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let result = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) };
-        if result == 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error().map(|value| value as u32) {
-                Some(ERROR_PIPE_CONNECTED) => return Ok(()),
-                Some(ERROR_PIPE_LISTENING) => {}
-                _ => return Err(err.into()),
-            }
+        if result != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error().map(|value| value as u32) {
+            Some(ERROR_PIPE_CONNECTED) => return Ok(()),
+            Some(ERROR_PIPE_LISTENING) => {}
+            _ => return Err(err.into()),
         }
         if Instant::now() >= deadline
             || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT

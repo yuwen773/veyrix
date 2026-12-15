@@ -146,6 +146,23 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+pub(crate) fn normalize_local_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(crate) fn verify_peer(
     process: &OwnedHandle,
     pipe_pid: u32,
@@ -161,9 +178,10 @@ pub(crate) fn verify_peer(
         peer_is_valid(pid, pipe_pid, expected_session, peer_session, alive),
         "process and pipe do not bind to the same live interactive peer"
     );
-    let actual = process_image(process)?;
+    let actual = normalize_local_path(&process_image(process)?);
+    let expected = normalize_local_path(expected_path);
     let actual = actual.to_str().context("invalid Unicode peer image path")?;
-    let expected = expected_path
+    let expected = expected
         .to_str()
         .context("invalid Unicode expected image path")?;
     ensure!(
@@ -245,7 +263,11 @@ pub(crate) fn write_message(pipe: &OwnedHandle, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::peer_is_valid;
+    use std::path::Path;
+
+    use super::{handle, normalize_local_path, peer_is_valid, verify_peer};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     #[test]
     fn elevation_binds_a_live_matching_process_in_the_interactive_session() {
@@ -254,5 +276,42 @@ mod tests {
         assert!(!peer_is_valid(7, 7, 2, 3, true));
         assert!(!peer_is_valid(7, 7, 0, 0, true));
         assert!(!peer_is_valid(7, 7, 2, 2, false));
+    }
+
+    #[test]
+    fn normalize_local_path_strips_only_verbatim_local_drive_prefix() {
+        assert_eq!(
+            normalize_local_path(Path::new(
+                r"\\?\D:\programe\Veyrix\payload\veyrix-bootstrap.exe"
+            )),
+            Path::new(r"D:\programe\Veyrix\payload\veyrix-bootstrap.exe")
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\C:\")),
+            Path::new(r"C:\")
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"D:\programe\Veyrix")),
+            Path::new(r"D:\programe\Veyrix")
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\UNC\server\share\veyrix.exe")),
+            Path::new(r"\\?\UNC\server\share\veyrix.exe")
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\Volume{01234567}\veyrix.exe")),
+            Path::new(r"\\?\Volume{01234567}\veyrix.exe")
+        );
+    }
+
+    #[test]
+    fn verify_peer_matches_canonicalized_verbatim_path_for_live_process() {
+        let pid = std::process::id();
+        let current =
+            handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })
+                .unwrap();
+        let canonical = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        verify_peer(&current, pid, &canonical).unwrap();
     }
 }

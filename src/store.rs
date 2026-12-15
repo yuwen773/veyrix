@@ -42,6 +42,9 @@ use crate::probe::ConnectivityKind;
 use crate::wifi::parse_guid;
 
 pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Veyrix";
+/// 宿主插件平台在数据根目录下维护的子目录名；其中的文件由插件管理器管理，
+/// 不属于守护数据文件，因此不参与单链接校验与 ACL 收紧。
+pub const PLATFORM_DATA_DIR_NAME: &str = "Plugins";
 /// 过渡版 AutoNetGuard 数据目录（用于安全状态保守迁移，绝不写入或删除旧目录）。
 pub const LEGACY_AUTONETGUARD_DATA_DIR: &str = r"C:\ProgramData\AutoNetGuard";
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -372,10 +375,19 @@ impl Store {
             (self.logs_dir(), true),
             (self.private_dir(), false),
         ] {
+            let allow_platform_dir = dir == self.root;
             for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
+                let entry = entry?;
+                let path = entry.path();
                 if path == self.private_dir() || path == self.logs_dir() {
                     continue;
+                }
+                if entry.file_type()?.is_dir() && allow_platform_dir {
+                    if is_platform_data_dir(&path) {
+                        verify_platform_data_dir(&path)?;
+                        continue;
+                    }
+                    bail!("安全拒绝：数据目录下出现未授权的子目录 {}", path.display());
                 }
                 verify_regular_object(&path)?;
                 if !cfg!(test) {
@@ -1507,6 +1519,26 @@ pub fn verify_regular_object(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_platform_data_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(PLATFORM_DATA_DIR_NAME))
+}
+
+/// 插件平台目录由宿主插件管理器创建和维护，只做最低限度校验：
+/// 必须是普通目录（无重解析点），所有者必须可信；不在守护侧改写其 ACL。
+fn verify_platform_data_dir(path: &Path) -> Result<()> {
+    validate_path_components(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("安全拒绝：插件平台目录不是普通目录 {}", path.display());
+    }
+    if !cfg!(test) {
+        require_privileged_owner(path)?;
+    }
+    Ok(())
+}
+
 pub fn ensure_secure_directory(path: &Path, public_read: bool) -> Result<()> {
     validate_path_components(path)?;
     if !path.try_exists()? {
@@ -1893,6 +1925,34 @@ mod tests {
         let _ = grant_users_full_control_for_cleanup(&store.private_dir());
         let _ = grant_users_full_control_for_cleanup(&store.logs_dir());
         let _ = grant_users_full_control_for_cleanup(store.root());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_private_storage_accepts_plugin_platform_directory() {
+        let dir = isolated_dir("platform-dir");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+        fs::create_dir_all(dir.join(PLATFORM_DATA_DIR_NAME).join("official.demo")).unwrap();
+
+        store.prepare_private_storage().unwrap();
+
+        let _ = grant_users_full_control_for_cleanup(&store.private_dir());
+        let _ = grant_users_full_control_for_cleanup(&store.logs_dir());
+        let _ = grant_users_full_control_for_cleanup(store.root());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_private_storage_rejects_unknown_subdirectory() {
+        let dir = isolated_dir("unknown-dir");
+        let store = Store::at(&dir);
+        store.ensure_dirs().unwrap();
+        fs::create_dir_all(dir.join("rogue")).unwrap();
+
+        let err = store.prepare_private_storage().unwrap_err();
+        assert!(err.to_string().contains("未授权的子目录"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
