@@ -242,7 +242,7 @@ GNU 工具链（`x86_64-pc-windows-gnu` + WinLibs `windres`）同时在 CI 中�
 - **代码签名与校验**：
   - 所有官方发行产物均在 GitHub Actions `windows-latest` 上通过双构建确定性校验自动生成，并附统一 `SHA256SUMS.txt`；仓库维护与发布审批人为 `yuwen773`。
   - 官方插件包与目录由 ECDSA P-256 信任根 `official-v1` 签名验签；Windows 安装器代码签名方案详见 [代码签名指南](docs/CODE_SIGNING.md)。
-- **版本发布记录**：最新正式版变更见 [v0.4.1 发行说明](docs/releases/v0.4.1.md) 与 [GitHub Releases](https://github.com/yuwen773/veyrix/releases)。
+- **版本发布记录**：最新正式版变更见 [v0.4.2 发行说明](docs/releases/v0.4.2.md) 与 [GitHub Releases](https://github.com/yuwen773/veyrix/releases)。
 
 ---
 
