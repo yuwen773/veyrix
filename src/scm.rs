@@ -40,24 +40,7 @@ pub const DISPLAY_NAME: &str = "Veyrix 校园网自愈守护";
 pub const SERVICE_DESCRIPTION: &str =
     "Veyrix — Quietly resilient. 自动重连主校园 Wi-Fi 并维持 CSUST Dr.COM 认证（不重置网卡）。";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScmState {
-    NotInstalled,
-    Running,
-    Stopped,
-    Other,
-}
-
-impl ScmState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NotInstalled => "未安装",
-            Self::Running => "运行中",
-            Self::Stopped => "已停止",
-            Self::Other => "过渡状态",
-        }
-    }
-}
+pub use veyrix_proto::ScmState;
 
 fn is_service_missing(err: &windows_service::Error) -> bool {
     matches!(err, windows_service::Error::Winapi(io_err) if io_err.raw_os_error() == Some(1060))
@@ -645,7 +628,10 @@ impl ScmOps for Win32ScmOps<'_> {
         let _pins = self.store.pin_storage()?;
         self.store.verify_runtime_storage()?;
         verify_regular_object(&path)?;
-        Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+        let bytes = veyrix_fs::read_regular_bounded(&path, 1024 * 1024)
+            .map_err(|error| anyhow::Error::new(error).context("读取安装日志失败"))?
+            .context("安装日志文件缺失")?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     fn save_journal(&mut self, journal: &InstallJournal) -> Result<()> {
@@ -1275,8 +1261,35 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
 }
 
 fn copy_binary_atomically(source: &Path, target: &Path) -> Result<()> {
-    let bytes = fs::read(source)?;
-    if !fs::read(target).is_ok_and(|previous| previous == bytes) {
+    // 先比长度+内容哈希，相等直接跳过写入，避免把整个 exe 读两份进内存做比较。
+    fn file_sha256(path: &Path) -> Result<Option<(u64, [u8; 32])>> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = match veyrix_fs::open_regular(path) {
+            Ok(file) => file,
+            Err(veyrix_fs::FsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut hasher = Sha256::new();
+        let mut length = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            length += read as u64;
+            hasher.update(&buffer[..read]);
+        }
+        Ok(Some((length, hasher.finalize().into())))
+    }
+
+    if file_sha256(source)? == file_sha256(target)? && fs::metadata(target).is_ok() {
+        // 内容一致：跳过重写（下方仍会复检目标与 ACL）。
+    } else {
+        let bytes = fs::read(source)?;
         atomic_write(target, &bytes)?;
     }
     verify_regular_object(target)?;

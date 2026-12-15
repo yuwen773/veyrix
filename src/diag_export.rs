@@ -461,6 +461,7 @@ mod tests {
             connectivity: Some(ConnectivityKind::HttpOrTlsFailure),
             portal_state: "需要登录".into(),
             paused_reason: Some("凭据被拒绝：upstream echo TopSecretPwd! 2023123456".into()),
+            paused_code: Some("credentials_rejected".into()),
             submission_pending: false,
             total_attempts: 2,
             disconnect_attempts: 1,

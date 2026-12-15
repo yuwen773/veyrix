@@ -13,17 +13,16 @@ use zeroize::Zeroize;
 
 use crate::diag_export;
 use crate::interlock::{self, GuardianLease, InstallLease, ReconnectLeaseOutcome};
-use crate::json_out::{self, CliError, EffectiveConfigSummary, ErrorCode};
+use crate::json_out::{self, CliError, ErrorCode};
 use crate::net::DirectHttpClient;
 #[cfg(test)]
 use crate::policy::PersistedGuardState;
-use crate::portal::{self, Credentials, PORTAL_ORIGIN, PortalDiagnosis};
+use crate::portal::{self, Credentials, PORTAL_ORIGIN};
 use crate::probe::{self, ConnectivityKind, InternetCheck};
-use crate::scm::{self, LegacyServiceStatus, ScmState};
+use crate::scm::{self, ScmState};
 use crate::service::{self, SERVICE_NAME};
 use crate::store::{
-    Config, GuardMigrationOutcome, LEGACY_AUTONETGUARD_DATA_DIR, StatusSnapshot, Store,
-    validate_path_components,
+    Config, GuardMigrationOutcome, LEGACY_AUTONETGUARD_DATA_DIR, Store, validate_path_components,
 };
 use crate::wifi::{self, WifiActionResult, WifiProfile, WifiState};
 
@@ -221,15 +220,10 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct WifiListJson {
-    profiles: Vec<WifiProfile>,
-}
-
 fn cmd_wifi(json: bool) -> Result<()> {
     let profiles = wifi::list_profiles()?;
     if json {
-        return json_out::print_ok(WifiListJson { profiles });
+        return json_out::print_ok(veyrix_proto::WifiListReply { profiles });
     }
     if profiles.is_empty() {
         println!("未发现任何已保存的无线配置。");
@@ -504,45 +498,25 @@ fn cmd_migrate_state(store: &Store, to_legacy: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-struct LegacyServiceJson {
-    name: &'static str,
-    installed: bool,
-    state: ScmState,
-    auto_starts: bool,
-    conflicts: bool,
-}
-
-impl From<LegacyServiceStatus> for LegacyServiceJson {
-    fn from(s: LegacyServiceStatus) -> Self {
-        Self {
-            name: s.name,
-            installed: s.installed,
-            state: s.state,
-            auto_starts: s.auto_starts(),
-            conflicts: s.conflicts(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct StatusJsonData {
-    service_name: &'static str,
-    service_state: ScmState,
-    legacy_services: Vec<LegacyServiceJson>,
-    snapshot: Option<StatusSnapshot>,
-}
-
 fn cmd_status(store: &Store, json: bool) -> Result<()> {
     let svc_state = scm::query_service_state(SERVICE_NAME);
     let legacy_statuses = scm::all_legacy_statuses();
     let snapshot = store.load_status()?;
 
     if json {
-        return json_out::print_ok(StatusJsonData {
-            service_name: SERVICE_NAME,
+        return json_out::print_ok(veyrix_proto::StatusReply {
+            service_name: SERVICE_NAME.to_owned(),
             service_state: svc_state,
-            legacy_services: legacy_statuses.into_iter().map(Into::into).collect(),
+            legacy_services: legacy_statuses
+                .into_iter()
+                .map(|s| veyrix_proto::LegacyServiceJson {
+                    name: s.name.to_owned(),
+                    installed: s.installed,
+                    state: s.state,
+                    auto_starts: s.auto_starts(),
+                    conflicts: s.conflicts(),
+                })
+                .collect(),
             snapshot,
         });
     }
@@ -641,26 +615,25 @@ fn cmd_status(store: &Store, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-struct DiagnoseLinkJson {
-    source: &'static str,
-    profile_name: String,
-    interface_id: String,
-    state: WifiState,
-    state_label: String,
-    address: Option<String>,
-    if_index: u32,
-    dns_servers: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct DiagnoseJsonData {
-    target_found: bool,
-    link: Option<DiagnoseLinkJson>,
-    internet: Option<InternetCheck>,
-    portal: Option<PortalDiagnosis>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exported_path: Option<String>,
+fn diagnose_internet(check: &InternetCheck) -> veyrix_proto::DiagnoseInternet {
+    veyrix_proto::DiagnoseInternet {
+        online: check.online,
+        dns_failure: check.dns_failure,
+        dns_unresolved: check.dns_unresolved,
+        connectivity: check.connectivity,
+        ip_liveness_reachable: check.ip_liveness_reachable,
+        probes: check
+            .probes
+            .iter()
+            .map(|probe| veyrix_proto::DiagnoseProbe {
+                target: probe.target.clone(),
+                passed: probe.passed,
+                status: probe.status.clone(),
+                elapsed_ms: probe.elapsed_ms,
+                detail: probe.detail.clone(),
+            })
+            .collect(),
+    }
 }
 
 fn cmd_diagnose(
@@ -696,7 +669,7 @@ fn cmd_diagnose(
         };
 
         if json {
-            return json_out::print_ok(DiagnoseJsonData {
+            return json_out::print_ok(veyrix_proto::DiagnoseReply {
                 target_found: false,
                 link: None,
                 internet: None,
@@ -743,10 +716,10 @@ fn cmd_diagnose(
     };
 
     if json {
-        return json_out::print_ok(DiagnoseJsonData {
+        return json_out::print_ok(veyrix_proto::DiagnoseReply {
             target_found: true,
-            link: Some(DiagnoseLinkJson {
-                source,
+            link: Some(veyrix_proto::DiagnoseLink {
+                source: source.to_owned(),
                 profile_name,
                 interface_id: iface_id,
                 state_label: link.state.label(),
@@ -755,7 +728,7 @@ fn cmd_diagnose(
                 if_index: link.if_index,
                 dns_servers: link.dns_servers.iter().map(|d| d.to_string()).collect(),
             }),
-            internet: net_check,
+            internet: net_check.as_ref().map(diagnose_internet),
             portal: portal_diag,
             exported_path: exported_str,
         });
@@ -913,20 +886,15 @@ fn resolve_diagnose_target(
     Ok(None)
 }
 
-#[derive(Debug, Serialize)]
-struct LogsJsonData {
-    requested_lines: usize,
-    count: usize,
-    entries: Vec<String>,
-}
-
 fn cmd_logs(store: &Store, lines: usize, json: bool) -> Result<()> {
     let entries = store.read_recent_logs(lines)?;
     if json {
-        return json_out::print_ok(LogsJsonData {
+        let events = store.read_recent_events(lines)?;
+        return json_out::print_ok(veyrix_proto::LogsReply {
             requested_lines: lines,
-            count: entries.len(),
+            count: events.len(),
             entries,
+            events,
         });
     }
     if entries.is_empty() {
@@ -1011,7 +979,7 @@ fn read_config_show(store: &Store) -> Result<ConfigShowData> {
 }
 
 fn build_config_show_data(store: &Store, cfg: Config, has_credentials: bool) -> ConfigShowData {
-    let summary = EffectiveConfigSummary::from_config(&cfg, has_credentials);
+    let summary = json_out::effective_config_summary(&cfg, has_credentials);
     let matches_running_snapshot = store.load_status().ok().flatten().and_then(|snap| {
         let effective = snap.effective_config?;
         let running = store.load_running_config(snap.updated_at).ok().flatten()?;
@@ -1701,8 +1669,8 @@ mod tests {
         assert!(!show1.has_credentials);
 
         // 写入包含 effective_config 的新版快照，应识别一致
-        let new_snap = StatusSnapshot {
-            effective_config: Some(EffectiveConfigSummary::from_config(&cfg, false)),
+        let new_snap = crate::store::StatusSnapshot {
+            effective_config: Some(json_out::effective_config_summary(&cfg, false)),
             schema_version: Some(json_out::EXPERIMENTAL_SCHEMA_VERSION.into()),
             ..loaded_legacy
         };

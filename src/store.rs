@@ -1,16 +1,16 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -30,15 +30,13 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use zeroize::Zeroize;
 
-use crate::json_out::{CliError, EffectiveConfigSummary, ErrorCode};
+use crate::json_out::{CliError, ErrorCode};
 use crate::net::is_usable_resolved_ipv4;
 use crate::policy::{LegacyGuardState, LegacyHandoff, PersistedGuardState, PolicySettings};
 use crate::portal::{Credentials, PORTAL_ORIGIN, is_supported_portal_origin};
-use crate::probe::ConnectivityKind;
 use crate::wifi::parse_guid;
 
 pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Veyrix";
@@ -51,8 +49,10 @@ pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PORTAL_ADDRESS_MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::days(7);
 const PORTAL_ADDRESS_REFRESH: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const MAX_PORTAL_ADDRESSES: usize = 3;
+/// 本地状态类文件（配置/守卫/凭据/快照/重连）的统一读取上限。
+const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PortalNetwork {
     interface_id: String,
     wifi_profile: String,
@@ -78,13 +78,13 @@ impl PortalNetwork {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PortalAddressHistory {
     pub(crate) network: PortalNetwork,
     addresses: Vec<VerifiedPortalAddress>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct VerifiedPortalAddress {
     ip: Ipv4Addr,
     verified_at: DateTime<Utc>,
@@ -216,36 +216,8 @@ impl Config {
     }
 }
 
-/// 写给普通用户只读查看的运行状态快照（不含任何密码、Cookie 或凭据 URL）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusSnapshot {
-    pub updated_at: DateTime<Utc>,
-    pub state: String,
-    pub detail: String,
-    pub enabled: bool,
-    pub wifi_profile: String,
-    pub wifi_state: String,
-    pub direct_online: bool,
-    /// 探测失败的原因是纯 DNS 解析异常（而非链路/门户问题）。
-    #[serde(default)]
-    pub dns_failure: bool,
-    /// 细粒度外网连通性分类（用于区分纯 DNS、连通性未知、混合异常与传输不可达）。
-    #[serde(default)]
-    pub connectivity: Option<ConnectivityKind>,
-    pub portal_state: String,
-    pub paused_reason: Option<String>,
-    pub submission_pending: bool,
-    pub total_attempts: u32,
-    pub disconnect_attempts: u32,
-    pub last_recovery_seconds: Option<f64>,
-    pub last_recovery_at: Option<DateTime<Utc>>,
-    /// 实验性状态快照 Schema 版本（向后兼容旧版 `status.json`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<String>,
-    /// 投影出的非敏感生效配置摘要（供普通用户只读查询，绝不含凭据/账号/SSID）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_config: Option<EffectiveConfigSummary>,
-}
+pub use veyrix_proto::StatusSnapshot;
+use veyrix_proto::{LogEntry, LogEventFields, LogEventKind};
 
 /// 从过渡版 AutoNetGuard 保守迁移守卫安全状态的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,8 +475,10 @@ impl Store {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("读取配置失败：{}", path.display()))?;
+        let bytes = read_state_bounded(&path, MAX_STATE_FILE_BYTES)?
+            .with_context(|| format!("读取配置失败：{}", path.display()))
+            .unwrap_or_default();
+        let text = String::from_utf8(bytes).unwrap_or_default();
         let invalid_config = || {
             CliError::new(
                 ErrorCode::ConfigInvalid,
@@ -528,10 +502,8 @@ impl Store {
         let path = self.private_dir().join("portal-addresses.json");
         let stored = (|| {
             self.verify_file(&path, false).ok()?;
-            if fs::metadata(&path).ok()?.len() > 4096 {
-                return None;
-            }
-            serde_json::from_slice::<PortalAddressHistory>(&fs::read(path).ok()?).ok()
+            let bytes = veyrix_fs::read_regular_bounded(&path, 4096).ok()??;
+            serde_json::from_slice::<PortalAddressHistory>(&bytes).ok()
         })();
         match stored {
             Some(history) if history.network.matches(&network) => history,
@@ -567,8 +539,9 @@ impl Store {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let encrypted =
-            fs::read(&path).with_context(|| format!("读取加密凭据失败：{}", path.display()))?;
+        let encrypted = read_state_bounded(&path, MAX_STATE_FILE_BYTES)?
+            .with_context(|| format!("读取加密凭据失败：{}", path.display()))
+            .unwrap_or_default();
         let mut plain = dpapi_unprotect_local_machine(&encrypted)?;
         let parsed =
             serde_json::from_slice::<Credentials>(&plain).context("解密后的凭据 JSON 解析失败");
@@ -612,12 +585,13 @@ impl Store {
     pub fn read_guard_state(&self) -> Result<Option<PersistedGuardState>> {
         let path = self.guard_state_path();
         self.verify_file(&path, false)?;
-        let bytes = match fs::read(&path) {
+        let Some(bytes) = (match read_state_bounded(&path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(err).with_context(|| format!("读取守卫状态失败：{}", path.display()));
+                return Err(err).context(format!("读取守卫状态失败：{}", path.display()));
             }
+        }) else {
+            return Ok(None);
         };
         serde_json::from_slice(&bytes)
             .with_context(|| format!("解析守卫状态失败：{}", path.display()))
@@ -724,9 +698,11 @@ impl Store {
         if !cfg!(test) {
             verify_regular_object(&legacy_state_path)?;
         }
-        let source = fs::read(&legacy_state_path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(serde_json::from_slice::<PersistedGuardState>(&bytes)?));
+        let source =
+            read_state_bounded(&legacy_state_path, MAX_STATE_FILE_BYTES).and_then(|maybe| {
+                let bytes = maybe.context("旧版守卫状态文件缺失")?;
+                Ok(serde_json::from_slice::<PersistedGuardState>(&bytes)?)
+            });
         match source {
             Ok(mut legacy) => {
                 if legacy.paused_reason.is_some() {
@@ -772,8 +748,9 @@ impl Store {
             return Ok(());
         }
         let read_legacy = || -> Result<LegacyGuardState> {
-            serde_json::from_slice(&fs::read(&legacy_path)?)
-                .context("旧版守卫状态不符合已知的四字段格式")
+            let bytes = read_state_bounded(&legacy_path, MAX_STATE_FILE_BYTES)?
+                .context("旧版守卫状态文件缺失")?;
+            serde_json::from_slice(&bytes).context("旧版守卫状态不符合已知的四字段格式")
         };
         let previous = read_legacy()?;
         if current.legacy_handoff.is_none() {
@@ -882,10 +859,8 @@ impl Store {
     pub fn take_reconnect_request(&self, session: &str) -> Result<Option<ReconnectRequest>> {
         let req_path = self.reconnect_request_path();
         self.verify_file(&req_path, false)?;
-        let bytes = match fs::read(&req_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let Some(bytes) = read_state_bounded(&req_path, MAX_STATE_FILE_BYTES)? else {
+            return Ok(None);
         };
         let parsed = serde_json::from_slice::<ReconnectRequest>(&bytes);
         // The pre-R0-D format cannot be attributed to any guardian session.
@@ -911,13 +886,12 @@ impl Store {
     pub fn read_reconnect_reply(&self, req: &ReconnectRequest) -> Result<Option<(bool, String)>> {
         let path = self.private_dir().join("reconnect.reply");
         self.verify_file(&path, false)?;
-        match fs::read(&path) {
-            Ok(bytes) => {
+        match read_state_bounded(&path, MAX_STATE_FILE_BYTES)? {
+            Some(bytes) => {
                 let (id, ok, message): (String, bool, String) = serde_json::from_slice(&bytes)?;
                 Ok((req.id == id).then_some((ok, message)))
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
+            None => Ok(None),
         }
     }
 
@@ -931,10 +905,8 @@ impl Store {
     pub fn load_running_config(&self, updated_at: DateTime<Utc>) -> Result<Option<Config>> {
         let path = self.private_dir().join("running-config.json");
         self.verify_file(&path, false)?;
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let Some(bytes) = read_state_bounded(&path, MAX_STATE_FILE_BYTES)? else {
+            return Ok(None);
         };
         let (recorded_at, config): (DateTime<Utc>, Config) = serde_json::from_slice(&bytes)?;
         Ok((recorded_at == updated_at).then_some(config))
@@ -949,27 +921,56 @@ impl Store {
 
     pub fn load_status(&self) -> Result<Option<StatusSnapshot>> {
         let path = self.status_path();
-        if !path.exists() {
+        self.verify_file(&path, true)?;
+        let Some(bytes) = read_state_bounded(&path, MAX_STATE_FILE_BYTES)? else {
             return Ok(None);
-        }
-        let text = fs::read_to_string(&path)?;
-        Ok(Some(serde_json::from_str(&text)?))
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     pub fn append_log(&self, level: &str, message: &str) {
+        let fault = level != "INFO";
+        self.append_structured_log(
+            level,
+            message,
+            LogEventFields {
+                fault,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn append_structured_log(&self, level: &str, message: &str, fields: LogEventFields) {
         if self.verify_runtime_storage().is_err() {
             return;
         }
         let now = Local::now();
-        let file_name = format!("veyrix-{}.log", now.format("%Y-%m-%d"));
-        let path = self.logs_dir().join(file_name);
-        if self.verify_file(&path, true).is_ok()
-            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+        let date = now.format("%Y-%m-%d").to_string();
+        let time = now.format("%H:%M:%S").to_string();
+        let timestamp_ms = now.timestamp_millis();
+        let log_path = self.logs_dir().join(format!("veyrix-{date}.log"));
+        if self.verify_file(&log_path, true).is_ok()
+            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path)
         {
-            let line = format!(
-                "[{}] [{level}] {message}\n",
-                now.format("%Y-%m-%d %H:%M:%S")
-            );
+            let line = format!("[{date} {time}] [{level}] {message}\n");
+            let _ = f.write_all(line.as_bytes());
+        }
+        let events_path = self.logs_dir().join(format!("veyrix-{date}.events.jsonl"));
+        if self.verify_file(&events_path, true).is_ok()
+            && let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&events_path)
+            && let Ok(mut line) = serde_json::to_string(&LogEntry {
+                date,
+                time,
+                timestamp_ms,
+                level: level.to_string(),
+                message: message.to_string(),
+                fields,
+            })
+        {
+            line.push('\n');
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -984,9 +985,11 @@ impl Store {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if let Some(date_part) = name_str
-                .strip_prefix("veyrix-")
-                .and_then(|s| s.strip_suffix(".log"))
+            let date_part = name_str.strip_prefix("veyrix-").and_then(|s| {
+                s.strip_suffix(".log")
+                    .or_else(|| s.strip_suffix(".events.jsonl"))
+            });
+            if let Some(date_part) = date_part
                 && let Ok(date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
                 && date < cutoff
             {
@@ -995,7 +998,8 @@ impl Store {
         }
     }
 
-    pub fn read_recent_logs(&self, max_lines: usize) -> Result<Vec<String>> {
+    /// 按文件名倒序收集某后缀的日志文件（文本 `.log` 与结构化 `.events.jsonl` 共用）。
+    fn recent_log_files(&self, suffix: &str) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = fs::read_dir(self.logs_dir())
             .ok()
             .into_iter()
@@ -1005,27 +1009,77 @@ impl Store {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.starts_with("veyrix-") && s.ends_with(".log"))
+                    .is_some_and(|s| s.starts_with("veyrix-") && s.ends_with(suffix))
             })
             .collect();
         files.sort();
         files.reverse();
+        files
+    }
 
+    pub fn read_recent_logs(&self, max_lines: usize) -> Result<Vec<String>> {
         let mut collected = Vec::new();
-        for path in files {
-            let content = fs::read_to_string(&path).unwrap_or_default();
-            for line in content.lines().rev() {
-                collected.push(line.to_string());
-                if collected.len() >= max_lines {
-                    break;
-                }
-            }
+        for path in self.recent_log_files(".log") {
             if collected.len() >= max_lines {
                 break;
+            }
+            let remaining = max_lines - collected.len();
+            for line in read_last_lines(&path, remaining).into_iter().rev() {
+                collected.push(line);
             }
         }
         collected.reverse();
         Ok(collected)
+    }
+
+    pub fn read_recent_events(&self, max_lines: usize) -> Result<Vec<LogEntry>> {
+        let files = self.recent_log_files(".events.jsonl");
+        let mut collected = Vec::new();
+        if !files.is_empty() {
+            let earliest_date = files.last().and_then(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_prefix("veyrix-"))
+                    .and_then(|s| s.strip_suffix(".events.jsonl"))
+                    .map(str::to_string)
+            });
+            for path in &files {
+                if collected.len() >= max_lines {
+                    break;
+                }
+                let remaining = max_lines - collected.len();
+                for line in read_last_lines(path, remaining).iter().rev() {
+                    if let Ok(entry) = serde_json::from_str::<LogEntry>(line) {
+                        collected.push(entry);
+                    }
+                }
+            }
+            collected.reverse();
+            if collected.len() < max_lines
+                && let Some(earliest) = earliest_date.as_deref()
+            {
+                // events 只覆盖最近日期时，把更早日期的旧文本日志解析后拼在前面，
+                // 避免升级结构化日志后历史记录在界面上整体消失。事件文件覆盖日期
+                // 的文本行（结构化日志双写）按日期过滤掉，防止重复。
+                let want = max_lines - collected.len();
+                let mut legacy: Vec<LogEntry> = self
+                    .read_recent_logs(max_lines + want)?
+                    .iter()
+                    .map(|line| parse_legacy_log_line(line))
+                    .filter(|entry| !entry.date.is_empty() && entry.date.as_str() < earliest)
+                    .collect();
+                let skip = legacy.len().saturating_sub(want);
+                legacy.drain(..skip);
+                legacy.extend(collected);
+                collected = legacy;
+            }
+            return Ok(collected);
+        }
+        let lines = self.read_recent_logs(max_lines)?;
+        Ok(lines
+            .iter()
+            .map(|line| parse_legacy_log_line(line))
+            .collect())
     }
 
     /// 删除整个数据目录（`uninstall --purge`）。必须先通过固定目标/所有权/重解析点校验。
@@ -1051,59 +1105,154 @@ impl Store {
     }
 }
 
+/// 从文件尾部分块读取最近 `max_lines` 行（正序），避免整文件读入内存。
+/// 切块边界按字节切分行文本无碍（UTF-8 续字节不含换行字节，逐行再解码）。
+fn read_last_lines(path: &Path, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(mut pos) = file.seek(SeekFrom::End(0)) else {
+        return Vec::new();
+    };
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newlines = 0usize;
+    while pos > 0 {
+        let chunk_len = 8192u64.min(pos);
+        pos -= chunk_len;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).is_err() {
+            break;
+        }
+        newlines += buf.iter().filter(|byte| **byte == b'\n').count();
+        chunks.push(buf);
+        if newlines > max_lines {
+            break;
+        }
+    }
+    chunks.reverse();
+    let bytes: Vec<u8> = chunks.concat();
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if pos > 0 && !lines.is_empty() {
+        // 停在文件中间：首行是被切断的残行，丢弃（后续行已足够）。
+        lines.remove(0);
+    }
+    let skip = lines.len().saturating_sub(max_lines);
+    lines.drain(..skip);
+    lines
+}
+
+fn parse_legacy_log_line(line: &str) -> LogEntry {
+    let mut date = String::new();
+    let mut time = String::new();
+    let mut level = "INFO".to_string();
+    let mut message = line.to_string();
+    if let Some(rest) = line.strip_prefix('[')
+        && let Some((stamp, rest)) = rest.split_once("] [")
+        && let Some((level_part, message_part)) = rest.split_once("] ")
+    {
+        if let Some((date_part, time_part)) = stamp.split_once(' ') {
+            date = date_part.to_string();
+            time = time_part.to_string();
+        }
+        level = level_part.to_string();
+        message = message_part.to_string();
+    }
+    let timestamp_ms =
+        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .and_then(|naive| naive.and_local_timezone(Local).single())
+            .map(|local| local.timestamp_millis())
+            .unwrap_or(0);
+    let mut fields = LogEventFields {
+        fault: level != "INFO",
+        ..Default::default()
+    };
+    if let Some(rest) = message.strip_prefix("状态=")
+        && let Some((state, rest)) = rest.split_once(" | Wi-Fi=")
+        && let Some((wifi, detail)) = rest.split_once(" | ")
+    {
+        fields.kind = LogEventKind::State;
+        fields.state = Some(state.to_string());
+        // 旧文本日志没有稳定码，只能在此一处按已知状态文案回填（新日志写码，不走这里）。
+        fields.state_code = Some(
+            match state {
+                "校园网在线" => "online",
+                "已暂停恢复" => "guard_disabled",
+                "认证已暂停" => "paused",
+                "提交结果待复检" => "submission_pending",
+                "正在自愈" => "needs_login",
+                _ => "other",
+            }
+            .to_string(),
+        );
+        fields.wifi = Some(wifi.to_string());
+        if wifi == "已连接" {
+            fields.wifi_code = Some("connected".to_string());
+        }
+        fields.detail = Some(detail.to_string());
+        fields.fault = fields.state_code.as_deref() != Some("online");
+    }
+    LogEntry {
+        date,
+        time,
+        timestamp_ms,
+        level,
+        message,
+        fields,
+    }
+}
+
+/// 有界读取状态文件：不存在返回 `None`，重解析点/超限按安全拒绝处理。
+fn read_state_bounded(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
+    match veyrix_fs::read_regular_bounded(path, maximum) {
+        Ok(bytes) => Ok(bytes),
+        Err(veyrix_fs::FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(veyrix_fs::FsError::Io(error)) => {
+            Err(error).with_context(|| format!("读取 {} 失败", path.display()))
+        }
+        Err(veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge) => {
+            Err(anyhow::Error::new(veyrix_fs::FsError::UnsafePath)
+                .context(format!("安全拒绝：{} 不安全或过大", path.display())))
+        }
+    }
+}
+
 /// 原子写文件（带重试，容忍 Windows Defender / 索引器的短暂文件锁竞争）。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     require_regular_path(path)?;
     let delays = [50u64, 100, 200];
-    let pid = std::process::id();
     for attempt in 0..=delays.len() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = PathBuf::from(format!("{}.{pid}.{stamp}.{attempt}.tmp", path.display()));
-        let mut owns_temp = false;
-        let write_res = (|| -> Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            owns_temp = true;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            replace_file_win32(&tmp, path)?;
-            Ok(())
-        })();
-        match write_res {
+        match veyrix_fs::atomic_replace(path, bytes) {
             Ok(()) => return Ok(()),
-            Err(err) => {
-                if owns_temp {
-                    let _ = fs::remove_file(&tmp);
-                }
+            Err(error) => {
                 if attempt < delays.len() {
                     thread::sleep(Duration::from_millis(delays[attempt]));
                 } else {
-                    return Err(err).with_context(|| format!("原子写入失败：{}", path.display()));
+                    return Err(match error {
+                        veyrix_fs::FsError::Io(error) => anyhow::Error::from(error)
+                            .context(format!("原子写入失败：{}", path.display())),
+                        veyrix_fs::FsError::UnsafePath => {
+                            // 保留类型供 json_out 分类为 STORAGE_SECURITY_ERROR，不回显路径。
+                            anyhow::Error::new(veyrix_fs::FsError::UnsafePath)
+                                .context("安全拒绝：不安全（重解析点）写入路径")
+                        }
+                        veyrix_fs::FsError::TooLarge => {
+                            anyhow!("原子写入数据过大：{}", path.display())
+                        }
+                    });
                 }
             }
         }
     }
     unreachable!()
-}
-
-fn replace_file_win32(src: &Path, dst: &Path) -> Result<()> {
-    let src_w = to_wide_nul(src.as_os_str());
-    let dst_w = to_wide_nul(dst.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error()).context("MoveFileExW 替换失败")
-    } else {
-        Ok(())
-    }
 }
 
 pub(crate) fn encrypt_credentials(creds: &Credentials) -> Result<Vec<u8>> {
@@ -1494,7 +1643,7 @@ pub fn pin_directory(path: &Path) -> Result<File> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = dir.metadata()?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if !meta.is_dir() || veyrix_fs::is_reparse_point(&meta) {
         bail!("安全拒绝：需要普通目录 {}", path.display());
     }
     Ok(dir)
@@ -1530,7 +1679,7 @@ fn is_platform_data_dir(path: &Path) -> bool {
 fn verify_platform_data_dir(path: &Path) -> Result<()> {
     validate_path_components(path)?;
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if !meta.is_dir() || veyrix_fs::is_reparse_point(&meta) {
         bail!("安全拒绝：插件平台目录不是普通目录 {}", path.display());
     }
     if !cfg!(test) {
@@ -1590,7 +1739,7 @@ fn require_regular_path(path: &Path) -> Result<()> {
     validate_path_components(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => {
-            bail!("安全拒绝：需要普通单链接文件 {}", path.display());
+            bail!("安全拒绝：需要普通单链接文件（硬链接/重解析点拒绝）");
         }
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1600,45 +1749,28 @@ fn require_regular_path(path: &Path) -> Result<()> {
 
 pub fn path_is_reparse_point(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0),
+        Ok(meta) => Ok(veyrix_fs::is_reparse_point(&meta)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err).with_context(|| format!("无法读取路径属性：{}", path.display())),
     }
 }
 
-fn path_reparse_state(path: &Path) -> Result<bool> {
-    path_is_reparse_point(path)
-}
-
-/// 递归检查整棵目录树，拒绝任何重解析点，避免删除/ACL 被重定向。
+/// 检查整棵目录树，拒绝任何重解析点，避免删除/ACL 被重定向（委托 veyrix-fs 有界遍历）。
 fn assert_tree_without_reparse_points(root: &Path) -> Result<()> {
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(path) = stack.pop() {
-        visited += 1;
-        if visited > 10_000 {
-            bail!(
-                "安全拒绝：数据目录条目过多（{}），请人工核查",
-                root.display()
-            );
-        }
-        if path_reparse_state(&path)? {
-            bail!(
-                "安全拒绝：数据目录包含重解析点（{}），请人工核查后再删除。",
-                path.display()
-            );
-        }
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("读取路径属性失败：{}", path.display()))?;
-        if meta.is_dir() {
-            let entries =
-                fs::read_dir(&path).with_context(|| format!("读取目录失败：{}", path.display()))?;
-            for entry in entries {
-                stack.push(entry?.path());
-            }
+    match veyrix_fs::ensure_tree_has_no_reparse_points_bounded(root, 10_000) {
+        Ok(()) => Ok(()),
+        Err(veyrix_fs::FsError::TooLarge) => bail!(
+            "安全拒绝：数据目录条目过多（{}），请人工核查",
+            root.display()
+        ),
+        Err(veyrix_fs::FsError::UnsafePath) => bail!(
+            "安全拒绝：数据目录包含重解析点（{}），请人工核查后再删除。",
+            root.display()
+        ),
+        Err(veyrix_fs::FsError::Io(error)) => {
+            Err(error).with_context(|| format!("读取数据目录属性失败：{}", root.display()))
         }
     }
-    Ok(())
 }
 
 fn require_full_access(mask: u32, path: &Path) -> Result<()> {
@@ -1671,6 +1803,7 @@ fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn portal_addresses_are_bounded_fresh_and_scoped_to_the_campus_network() {
@@ -1779,6 +1912,84 @@ mod tests {
     }
 
     #[test]
+    fn structured_log_events_round_trip_and_keep_text_lines() {
+        let root = isolated_dir("structured-logs");
+        let store = Store::at(&root);
+        store.ensure_dirs().unwrap();
+        store.append_structured_log(
+            "WARN",
+            "DNS 解析故障",
+            LogEventFields {
+                kind: LogEventKind::Diagnostic,
+                topics: vec![veyrix_proto::LogTopic::Dns],
+                fault: true,
+                ..Default::default()
+            },
+        );
+        let events = store.read_recent_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, "WARN");
+        assert_eq!(events[0].fields.kind, LogEventKind::Diagnostic);
+        assert_eq!(events[0].fields.topics, vec![veyrix_proto::LogTopic::Dns]);
+        assert!(events[0].fields.fault);
+        let lines = store.read_recent_logs(10).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("DNS 解析故障"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_last_lines_returns_the_tail_across_chunks() {
+        let root = isolated_dir("tail-lines");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("big.log");
+        let mut content = String::new();
+        for index in 0..2000 {
+            content.push_str(&format!("line-{index}\n"));
+        }
+        content.push_str("final-line-without-newline");
+        fs::write(&path, content).unwrap();
+        assert_eq!(
+            read_last_lines(&path, 3),
+            ["line-1998", "line-1999", "final-line-without-newline"]
+        );
+        assert_eq!(read_last_lines(&path, 0), Vec::<String>::new());
+        assert!(read_last_lines(&root.join("missing.log"), 5).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_recent_events_merges_older_legacy_text_logs() {
+        let root = isolated_dir("structured-logs-legacy-merge");
+        let store = Store::at(&root);
+        store.ensure_dirs().unwrap();
+        // 升级前的旧文本日志（更早日期）。
+        fs::write(
+            store.logs_dir().join("veyrix-2026-01-01.log"),
+            "[2026-01-01 08:00:00] [INFO] 状态=校园网在线 | Wi-Fi=已连接 | 外网在线\n",
+        )
+        .unwrap();
+        // 升级后的结构化日志（今天，双写文本+events，不应与自己重复）。
+        store.append_structured_log(
+            "INFO",
+            "新的结构化状态",
+            LogEventFields {
+                kind: LogEventKind::State,
+                state_code: Some("online".to_string()),
+                ..Default::default()
+            },
+        );
+        let events = store.read_recent_events(10).unwrap();
+        assert_eq!(events.len(), 2, "旧文本行应拼在结构化行之前且不重复双写行");
+        assert_eq!(events[0].date, "2026-01-01");
+        assert_eq!(events[0].fields.state_code.as_deref(), Some("online"));
+        assert_eq!(events[0].fields.wifi_code.as_deref(), Some("connected"));
+        assert!(!events[0].fields.fault);
+        assert_eq!(events[1].message, "新的结构化状态");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn tray_reads_v02_status_snapshot() {
         let snapshot = br#"{
             "updated_at": "2026-12-07T09:00:00Z",
@@ -1819,6 +2030,7 @@ mod tests {
             connectivity: None,
             portal_state: "Unknown".into(),
             paused_reason: Some("Authentication paused".into()),
+            paused_code: None,
             submission_pending: true,
             total_attempts: 1,
             disconnect_attempts: 0,

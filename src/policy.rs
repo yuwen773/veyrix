@@ -348,6 +348,39 @@ impl RecoveryPolicy {
         self.clear_stalled();
     }
 
+    /// 把自由文本暂停原因归类为稳定码，供快照/前端按码映射文案（关键词只在此一处）。
+    pub fn paused_code_for(reason: Option<&str>) -> Option<&'static str> {
+        let value = reason?;
+        let code = if value.contains("写入") || value.contains("持久化") {
+            "storage_write"
+        } else if value.contains("缺失")
+            || value.contains("损坏")
+            || value.contains("不可读")
+            || value.contains("无法验证")
+        {
+            "state_unreadable"
+        } else if value.contains("未确认") || value.contains("结果未知") {
+            "login_unknown"
+        } else if value.contains("凭据") || value.contains("密码") || value.contains("账号") {
+            "credentials_rejected"
+        } else if value.contains("VLAN") || value.contains("MAC") || value.contains("绑定") {
+            "binding_rejected"
+        } else if value.contains("人工验证") || value.contains("验证码") {
+            "manual_verification"
+        } else if value.contains("协议") || value.contains("TLS") {
+            "protocol_changed"
+        } else if value.contains("旧版冲突") {
+            "legacy_conflict"
+        } else if value.contains("旧版") || value.contains("回退") {
+            "legacy_record"
+        } else if value.contains("暂时异常") {
+            "portal_temporary"
+        } else {
+            "unknown"
+        };
+        Some(code)
+    }
+
     pub fn decide(&mut self, obs: &Observation, cfg: &PolicySettings, now: Instant) -> Decision {
         let mut persisted_changed = false;
 

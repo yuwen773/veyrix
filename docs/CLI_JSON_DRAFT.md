@@ -89,6 +89,13 @@
 约束：
 - `effective_config` 仅反映**服务当前已加载生效的布尔开关与计数**，绝不包含账号、密码、凭据哈希或私有目录详情。
 - 旧版 `status.json` 缺少 `schema_version` 或 `effective_config` 时，解析器必须平滑降级为 `None`，不影响既有命令运行。
+- 安全暂停时快照另带可选 `paused_code`（稳定分类码，如 `credentials_rejected`/`state_unreadable`/`storage_write`）：桌面端按码映射用户文案，不再对自由文本 `paused_reason` 做关键词匹配；旧快照无此字段时桌面端兼容回退原文分类。
+
+### 3.1 `logs --json` 数据结构
+
+`logs --json` 的 `data` 为 `{ requested_lines, count, entries, events }`：`entries` 是最近文本日志行（`veyrix-*.log`，兼容保留）；`events` 是结构化事件数组（`veyrix-*.events.jsonl`，含 `date/time/timestamp_ms/level/message/kind/state/state_code/wifi/wifi_code/detail/duration_seconds/topics/recovered/fault`）。`count` 等于 `events` 条数。结构化事件只覆盖最近日期时，更早日期的旧文本日志会被解析（回填 `state_code`/`wifi_code`）后拼到 `events` 前部，避免升级后历史记录丢失；文本行与结构化双写同日不会重复出现。
+
+> 桌面端插件快照的错误不是字符串数组，而是 `PluginIssue` 对象数组 `{ code, detail?, pluginId? }`（`code` 为稳定机器码，前端按码映射文案，未知码统一显示通用提示、不回显 `detail` 原文），见桌面端 IPC 契约。
 
 ---
 
