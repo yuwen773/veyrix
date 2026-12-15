@@ -140,7 +140,7 @@
 | 路径 / 对象 | 用途 | 权限边界 |
 | --- | --- | --- |
 | `C:\ProgramData\Veyrix\private\` | `config.toml`、`credentials.dpapi`、`guard_state.json`、`history.db`、`install-journal.json` | 仅 `SYSTEM` 与 `Administrators` 完全控制（受保护 DACL + 重解析点/所有者/链接数校验） |
-| `C:\ProgramData\Veyrix\`、`logs\` | `status.json`（只读状态快照）、`guardian.lock`、14 天滚动日志 | `SYSTEM`/`Administrators` 完全控制，`Users` 只读与执行 |
+| `C:\ProgramData\Veyrix\`、`logs\` | `status.json`（只读状态快照）、`guardian.lock`、14 天滚动日志（含结构化 events） | `SYSTEM`/`Administrators` 完全控制，`Users` 只读与执行 |
 | `C:\Program Files\Veyrix\` | `veyrix.exe` 服务与 CLI 可执行文件 | `SYSTEM`/`Administrators` 完全控制，`Users` 只读与执行 |
 | `Global\Veyrix.Guardian.Mutex` / `Install.Mutex` | 跨 Session 0 守护者与安装维护租约 | 显式 SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` |
 | `Veyrix.History.v1` / `Veyrix.Reconnect.v1` | 桌面端只读历史查询与受控重连命名管道 | 服务端校验客户端身份与受控协议白名单，绝不暴露凭据 |
@@ -158,7 +158,7 @@
 | `veyrix status [--json]` | 查看服务运行状态、Wi-Fi 链路、外网直连分类、生效策略摘要与上次恢复耗时 |
 | `veyrix diagnose [--profile <名>] [--json] [--export <路径>]` | 只读网络与门户前置诊断；`--export` 按严格字段白名单导出脱敏 JSON（不含凭据、日志原文、IP/MAC、SSID） |
 | `veyrix wifi [--json]` | 列出本机已保存的 Wi-Fi 配置 |
-| `veyrix logs [-n <行数>] [--json]` | 查看最近滚动日志（默认 50 行） |
+| `veyrix logs [-n <行数>] [--json]` | 查看最近滚动日志（默认 50 行）；`--json` 额外返回结构化 `events`（含状态码/主题/耗时，字段见 docs/CLI_JSON_DRAFT.md） |
 
 ### 安装、配置与运维控制（管理员终端）
 
