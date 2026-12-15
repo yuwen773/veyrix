@@ -246,7 +246,7 @@ const COMMANDS: Record<CmdId, { label: string; text: string }> = {
   verify: {
     label: 'PowerShell (核验下载哈希)',
     text: `Get-Content SHA256SUMS.txt
-Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.0_x64-setup.exe"`,
+Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.1_x64-setup.exe"`,
   },
 }
 
@@ -663,8 +663,8 @@ export function App() {
                   </li>
                 </ul>
                 <div className="artifact-strip">
-                  <span>当前用户安装包 / 绿色便携包（v0.4.0）</span>
-                  <code>Veyrix_0.4.0_x64-setup.exe</code>
+                  <span>当前用户安装包 / 绿色便携包（v0.4.1）</span>
+                  <code>Veyrix_0.4.1_x64-setup.exe</code>
                   <code>veyrix-desktop-portable-x64.zip</code>
                 </div>
               </Glass>
@@ -701,8 +701,8 @@ export function App() {
                   </li>
                 </ul>
                 <div className="artifact-strip">
-                  <span>独立核心包与统一校验清单（v0.4.0）</span>
-                  <code>veyrix-v0.4.0-x86_64-pc-windows-msvc.zip</code>
+                  <span>独立核心包与统一校验清单（v0.4.1）</span>
+                  <code>veyrix-v0.4.1-x86_64-pc-windows-msvc.zip</code>
                   <code>SHA256SUMS.txt</code>
                 </div>
               </Glass>
