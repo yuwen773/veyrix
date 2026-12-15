@@ -7,10 +7,10 @@ publish = false
 default-run = "veyrix-desktop"
 
 [features]
-# 可选目录通道：开启后读取 catalog/v2/stable，并使用独立的缓存、初始化标记与序列号。
-# 默认关闭，由发布构建显式开启；plugin_manager 与 plugin_market 依赖它区分 v1/v2。
+# 目录通道：开启后读取 catalog/v2/stable，并使用独立的缓存、初始化标记与序列号。
+# v1 目录已下线，默认开启与发行构建一致；如需旧通道可 --no-default-features --features plugin-host。
 plugin-catalog-v2 = []
-default = ["plugin-host"]
+default = ["plugin-host", "plugin-catalog-v2"]
 csp-spike = []
 # 打开 Tauri unstable API，多 WebView 托管依赖它。
 plugin-host = ["tauri/unstable"]
