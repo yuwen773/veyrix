@@ -11,29 +11,14 @@ use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    io::Write,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
     path::{Path, PathBuf},
-    ptr::null_mut,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use veyrix_plugin_installer::InstalledPlugin;
+use veyrix_plugin_package::Permission;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    Security::{
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
-        },
-        DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
-        SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    },
-    Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
-    System::Threading::{
-        CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
-    },
+    Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 
 pub const LIFECYCLE_SCHEMA_VERSION: u16 = 1;
@@ -88,6 +73,16 @@ impl LifecycleFile {
         {
             return Err("enabled or paused lifecycle requires a suppression watermark".into());
         }
+        if matches!(
+            self.pre_update_state,
+            Some(
+                LifecycleState::Updating
+                    | LifecycleState::Uninstalling
+                    | LifecycleState::Incompatible
+            )
+        ) {
+            return Err("pre-update state must be a settled lifecycle state".into());
+        }
         Ok(())
     }
 }
@@ -121,15 +116,16 @@ impl LifecyclePaths {
 /// Read the current lifecycle without creating or repairing anything.
 pub fn read(paths: &LifecyclePaths) -> Result<Option<LifecycleFile>, String> {
     let path = paths.file();
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("lifecycle metadata failed: {error}")),
+    let bytes = match veyrix_fs::read_regular_bounded(&path, MAX_LIFECYCLE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge) => {
+            return Err("lifecycle path is unsafe".into());
+        }
+        Err(veyrix_fs::FsError::Io(error)) => {
+            return Err(format!("lifecycle read failed: {error}"));
+        }
     };
-    if !metadata.is_file() || metadata.len() > MAX_LIFECYCLE_BYTES || is_reparse(&metadata) {
-        return Err("lifecycle path is unsafe".into());
-    }
-    let bytes = fs::read(&path).map_err(|error| format!("lifecycle read failed: {error}"))?;
     let file: LifecycleFile =
         serde_json::from_slice(&bytes).map_err(|_| "lifecycle state is corrupt".to_owned())?;
     file.validate()?;
@@ -187,11 +183,23 @@ pub fn begin_update(
     plugin_id: &str,
     transaction_id: &str,
 ) -> Result<LifecycleFile, String> {
+    // 已有未完成事务时拒绝重复开始，避免静默覆盖事务号与 pre-update 状态。
+    if let Ok(Some(current)) = read(paths)
+        && current.state == LifecycleState::Updating
+        && current.update_transaction_id.is_some()
+    {
+        return Err("plugin update already in progress".into());
+    }
     let now = now_offset()?;
     write_locked(paths, plugin_id, |mut current| {
         let previous = match current.state {
             LifecycleState::Enabled | LifecycleState::Paused => current.state,
-            _ => current.pre_update_state.unwrap_or(current.state),
+            LifecycleState::Updating | LifecycleState::Uninstalling => current
+                .pre_update_state
+                .unwrap_or(LifecycleState::InstalledDisabled),
+            LifecycleState::InstalledDisabled | LifecycleState::Incompatible => {
+                LifecycleState::InstalledDisabled
+            }
         };
         current.suppress_before = Some(match current.suppress_before {
             Some(existing) if existing > now => existing,
@@ -214,7 +222,22 @@ pub fn finish_update(
 ) -> Result<LifecycleFile, String> {
     let now = now_offset()?;
     write_locked(paths, plugin_id, |mut current| {
-        let target = current.pre_update_state.take().unwrap_or(fallback);
+        // pre-update 状态若被损坏地写成 Updating/Uninstalling，回退到投影状态。
+        let target = match current.pre_update_state.take() {
+            Some(
+                state @ (LifecycleState::Enabled
+                | LifecycleState::Paused
+                | LifecycleState::InstalledDisabled),
+            ) => state,
+            _ if matches!(
+                fallback,
+                LifecycleState::Updating | LifecycleState::Uninstalling
+            ) =>
+            {
+                LifecycleState::InstalledDisabled
+            }
+            _ => fallback,
+        };
         current.suppress_before = Some(match current.suppress_before {
             Some(existing) if existing > now => existing,
             _ => now,
@@ -288,7 +311,10 @@ pub fn reset(
     let _guard = LifecycleGate::acquire(plugin_id).ok();
     let epoch = match read(paths) {
         Ok(Some(file)) => file.lifecycle_epoch.saturating_add(1),
-        _ => 1,
+        // 文件损坏/新版 schema 时尽量从原始 JSON 抢救 epoch，避免回退到 1 破坏单调性。
+        _ => salvage_epoch(paths)
+            .map(|value| value.saturating_add(1))
+            .unwrap_or(1),
     };
     let next = LifecycleFile {
         schema_version: LIFECYCLE_SCHEMA_VERSION,
@@ -303,13 +329,22 @@ pub fn reset(
     Ok(next)
 }
 
+/// Best-effort epoch recovery from a corrupt/newer lifecycle file.
+fn salvage_epoch(paths: &LifecyclePaths) -> Option<u64> {
+    let bytes = veyrix_fs::read_regular_bounded(&paths.file(), MAX_LIFECYCLE_BYTES)
+        .ok()
+        .flatten()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("lifecycleEpoch")?.as_u64()
+}
+
 fn write_atomic(paths: &LifecyclePaths, value: &LifecycleFile) -> Result<(), String> {
     let directory = paths.state_directory();
     fs::create_dir_all(&directory).map_err(|error| format!("lifecycle directory: {error}"))?;
     ensure_dir_not_reparse(&directory)?;
     let destination = paths.file();
     if let Ok(metadata) = fs::symlink_metadata(&destination)
-        && is_reparse(&metadata)
+        && veyrix_fs::is_unsafe_link(&metadata)
     {
         return Err("lifecycle path is a reparse point".into());
     }
@@ -318,28 +353,8 @@ fn write_atomic(paths: &LifecyclePaths, value: &LifecycleFile) -> Result<(), Str
     if bytes.len() as u64 > MAX_LIFECYCLE_BYTES {
         return Err("lifecycle state is too large".into());
     }
-    let temporary = destination.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        replace_file(&temporary, &destination)?;
-        Ok::<(), io::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|error| format!("lifecycle write failed: {error}"))
+    veyrix_fs::atomic_replace(&destination, &bytes)
+        .map_err(|error| format!("lifecycle write failed: {error}"))
 }
 
 fn now_offset() -> Result<DateTime<FixedOffset>, String> {
@@ -352,38 +367,8 @@ fn now_offset() -> Result<DateTime<FixedOffset>, String> {
 
 fn ensure_dir_not_reparse(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| format!("lifecycle dir: {error}"))?;
-    if !metadata.is_dir() || is_reparse(&metadata) {
+    if veyrix_fs::ensure_normal_directory(&metadata).is_err() {
         return Err("lifecycle directory is unsafe".into());
-    }
-    Ok(())
-}
-
-fn is_reparse(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let ok = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -396,7 +381,8 @@ struct LifecycleGate {
 
 impl LifecycleGate {
     fn acquire(plugin_id: &str) -> Result<Self, String> {
-        let sid = current_user_sid()?;
+        let sid = veyrix_fs::current_user_sid()
+            .map_err(|error| format!("current user token unavailable: {error}"))?;
         let name = format!(r"Global\Veyrix.Plugin.{sid}.{plugin_id}.lifecycle");
         let mut wide = name.encode_utf16().collect::<Vec<_>>();
         wide.push(0);
@@ -436,109 +422,141 @@ impl Drop for LifecycleGate {
     }
 }
 
-fn current_user_sid() -> Result<String, String> {
-    let mut raw = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-        return Err(format!(
-            "current user token unavailable: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut length = 0u32;
-    unsafe {
-        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut length);
-    }
-    if !(32..=64 * 1024).contains(&length) {
-        return Err("current user token is invalid".into());
-    }
-    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            length,
-            &mut length,
-        )
-    } == 0
-    {
-        return Err(format!(
-            "current user token query failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return Err("current user SID could not be formatted".into());
-    }
-    let mut count = 0;
-    while unsafe { *text.add(count) } != 0 {
-        count += 1;
-    }
-    let value = String::from_utf16(unsafe { std::slice::from_raw_parts(text, count) })
-        .map_err(|_| "current user SID is invalid".to_owned());
-    unsafe {
-        LocalFree(text.cast());
-    }
-    value
-}
-
 /// Restrict a newly created state directory to the current user and SYSTEM.
 /// Best effort: the installer already created the data root privately.
 pub fn harden_state_directory(paths: &LifecyclePaths) -> Result<(), String> {
     let directory = paths.state_directory();
-    fs::create_dir_all(&directory).map_err(|error| format!("lifecycle directory: {error}"))?;
-    ensure_dir_not_reparse(&directory)?;
-    let sid = current_user_sid()?;
-    let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
-    let wide_sddl = std::ffi::OsStr::new(&sddl)
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut descriptor = std::ptr::null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(format!(
-            "lifecycle ACL could not be built: {}",
-            io::Error::last_os_error()
-        ));
+    veyrix_fs::ensure_private_dir(&directory).map_err(|error| match error {
+        veyrix_fs::FsError::Io(error) => format!("lifecycle ACL could not be applied: {error}"),
+        veyrix_fs::FsError::UnsafePath | veyrix_fs::FsError::TooLarge => {
+            "lifecycle directory is unsafe".into()
+        }
+    })
+}
+
+/// Projection and admission facade for one installed plugin.
+pub struct PluginLifecycle<'a> {
+    plugin: &'a InstalledPlugin,
+}
+
+impl<'a> PluginLifecycle<'a> {
+    pub fn new(plugin: &'a InstalledPlugin) -> Self {
+        Self { plugin }
     }
-    let wide_path = directory
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let result = unsafe {
-        SetFileSecurityW(
-            wide_path.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
-        )
-    };
-    unsafe {
-        LocalFree(descriptor);
+
+    /// Only launch-scope plugins participate in the host-owned lifecycle.
+    pub fn uses(&self) -> bool {
+        self.plugin
+            .manifest
+            .permissions
+            .contains(&Permission::AppsLaunchKnown)
     }
-    if result == 0 {
-        return Err(format!(
-            "lifecycle ACL could not be applied: {}",
-            io::Error::last_os_error()
-        ));
+
+    pub fn paths(&self) -> LifecyclePaths {
+        LifecyclePaths::new(&self.plugin.data_directory)
     }
-    Ok(())
+
+    pub fn projected(&self) -> LifecycleState {
+        state_from_install(self.plugin.enabled, self.plugin.paused_at_unix_ms)
+    }
+
+    pub fn sync(&self) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        sync_with_install(&self.paths(), &self.plugin.id, self.projected()).map(|_| ())
+    }
+
+    pub fn force(&self, state: LifecycleState) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        sync_with_install(&self.paths(), &self.plugin.id, state).map(|_| ())
+    }
+
+    /// Pause and uninstall must not be blocked by a corrupt or newer-schema
+    /// lifecycle file. Fall back to a path-safe reset of the admission ticket.
+    pub fn force_recovering(&self, state: LifecycleState) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        match self.force(state) {
+            Ok(()) => Ok(()),
+            Err(error) => reset(&self.paths(), &self.plugin.id, state)
+                .map(|_| ())
+                .map_err(|reset| format!("{error}; lifecycle reset failed: {reset}")),
+        }
+    }
+
+    /// Heal a transaction interrupted by a host crash and project the
+    /// installer's expectation into the lifecycle ticket.
+    pub fn heal_installed(&self) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        let projected = self.projected();
+        recover_interrupted(&self.paths(), &self.plugin.id, projected)
+            .and_then(|_| sync_with_install(&self.paths(), &self.plugin.id, projected))
+            .map(|_| ())
+            .or_else(|_| reset(&self.paths(), &self.plugin.id, projected).map(|_| ()))
+    }
+
+    /// Stamp an update transaction before the Worker is stopped.
+    pub fn begin_update(&self) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        let transaction = format!(
+            "{}-{}-{}",
+            self.plugin.id,
+            self.plugin.version,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        begin_update(&self.paths(), &self.plugin.id, &transaction).map(|_| ())
+    }
+
+    pub fn finish_update(&self) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        finish_update(&self.paths(), &self.plugin.id, self.projected()).map(|_| ())
+    }
+
+    /// Project a non-supervised plugin into a safe lifecycle. Updating and
+    /// Uninstalling are preserved so an interrupted transaction stays blocked.
+    pub fn project_inactive(&self, restriction: Option<&'static str>) -> Result<(), String> {
+        if !self.uses() {
+            return Ok(());
+        }
+        let paths = self.paths();
+        let current = match read(&paths) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        if current.as_ref().is_some_and(|file| {
+            matches!(
+                file.state,
+                LifecycleState::Updating | LifecycleState::Uninstalling
+            )
+        }) {
+            return Ok(());
+        }
+        let target = if restriction.is_some() {
+            LifecycleState::Incompatible
+        } else {
+            self.projected()
+        };
+        sync_with_install(&paths, &self.plugin.id, target).map(|_| ())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn root(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -591,6 +609,27 @@ mod tests {
         assert!(finished.update_transaction_id.is_none());
         assert_eq!(finished.pre_update_state, None);
 
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn duplicate_begin_update_is_rejected_and_finish_never_lands_on_updating() {
+        let data = root("dup-update");
+        let paths = LifecyclePaths::new(&data);
+        let id = "official.test-dup-update";
+
+        sync_with_install(&paths, id, LifecycleState::Paused).unwrap();
+        begin_update(&paths, id, "tx-a").unwrap();
+        assert_eq!(
+            begin_update(&paths, id, "tx-b").unwrap_err(),
+            "plugin update already in progress"
+        );
+        let current = read(&paths).unwrap().unwrap();
+        assert_eq!(current.update_transaction_id.as_deref(), Some("tx-a"));
+
+        // finish with a bogus Updating fallback still settles on pre-update state.
+        let finished = finish_update(&paths, id, LifecycleState::Updating).unwrap();
+        assert_eq!(finished.state, LifecycleState::Paused);
         let _ = fs::remove_dir_all(data);
     }
 
@@ -671,7 +710,8 @@ mod tests {
         .unwrap();
         let reset = reset(&paths, id, LifecycleState::Uninstalling).unwrap();
         assert_eq!(reset.state, LifecycleState::Uninstalling);
-        assert_eq!(reset.lifecycle_epoch, 1);
+        // Epoch is salvaged from the newer host's file instead of regressing to 1.
+        assert_eq!(reset.lifecycle_epoch, 8);
         assert!(
             read(&paths)
                 .unwrap()
