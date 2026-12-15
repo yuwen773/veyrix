@@ -6,6 +6,7 @@ export type GuardSnapshot = {
   wifi_state: string
   portal_state: string
   paused_reason: string | null
+  paused_code?: string | null
   last_recovery_seconds: number | null
   last_recovery_at: string | null
   effective_config?: {
@@ -72,7 +73,48 @@ export type PortalDiagnosis = {
   target_found: boolean
   link: { state_label: string; profile_name: string } | null
   internet: { online: boolean; connectivity?: string } | null
-  portal: { summary?: string; state?: string } | null
+  portal: {
+    portal_state: 'Unknown' | 'LoggedIn' | 'NeedsLogin'
+    summary: string
+    gateway_ready_for_login: boolean
+  } | null
+  exported_path?: string | null
+}
+
+/** Rust `ConnectivityKind` / `PortalState` 枚举值到用户文案的映射（单一前端映射点）。 */
+export const connectivityLabels: Record<string, string> = {
+  Online: '外网在线',
+  DnsFailure: 'DNS 解析故障（IP 链路可达）',
+  ConnectivityUnknown: 'DNS 全部失败且连通性未知',
+  MixedFailure: 'DNS/传输混合异常',
+  HttpOrTlsFailure: 'HTTP/TLS 或门户拦截异常',
+  TransportUnreachable: '外网传输不可达',
+}
+
+export function connectivityLabel(value: string | null | undefined): string | undefined {
+  if (!value) return undefined
+  return connectivityLabels[value] ?? value
+}
+
+export function portalStateLabel(value: string | null | undefined): string {
+  switch (value) {
+    case 'LoggedIn': return '已登录'
+    case 'NeedsLogin': return '需要登录'
+    case 'Unknown': return '未知'
+    default: return value ?? '未知'
+  }
+}
+
+/** 按 Rust 给出的 `portal_state` 判定门户卡片状态（不再依赖不存在的 `state` 字段）。 */
+export function portalToneFor(
+  diagnosis: PortalDiagnosis | null,
+  diagnosing: boolean,
+): 'running' | 'good' | 'warning' {
+  if (diagnosing) return 'running'
+  if (!diagnosis?.portal) return 'warning'
+  if (diagnosis.portal.portal_state === 'LoggedIn') return 'good'
+  if (diagnosis.portal.portal_state === 'NeedsLogin') return 'warning'
+  return diagnosis.internet?.online ? 'good' : 'warning'
 }
 
 export function takePassword(field: { value: string }): string {
@@ -117,7 +159,23 @@ export type PauseAdvice = {
  * 把后台的暂停原因翻译成用户能照做的说明。只按关键词归类，不回显原因原文：
  * 原文里可能带着门户回声的内容。
  */
-export function pauseAdvice(reason: string | null | undefined): PauseAdvice {
+const pauseAdviceByCode: Record<string, PauseAdvice> = {
+  storage_write: { text: 'Veyrix 无法保存守护状态，已暂停自动认证。请检查磁盘空间和目录权限后解除暂停。', primary: 'unblock' },
+  state_unreadable: { text: '守护状态文件缺失或无法验证，已暂停自动认证。请恢复可信备份或重新安装 Veyrix。', primary: 'none' },
+  login_unknown: { text: '多次认证结果未确认，已暂停自动认证。请核对账号密码后解除暂停。', primary: 'credentials' },
+  credentials_rejected: { text: '账号或密码被拒绝，已暂停自动认证。请修改账号密码后解除暂停。', primary: 'credentials' },
+  binding_rejected: { text: '门户拒绝了当前设备或 VLAN 绑定，已暂停自动认证。请在校园网管理页面核实绑定后解除暂停。', primary: 'unblock' },
+  manual_verification: { text: '门户要求人工验证，已暂停自动认证。请在浏览器中完成验证后解除暂停。', primary: 'unblock' },
+  protocol_changed: { text: '门户协议或配置发生变化，已暂停自动认证。请升级 Veyrix 后解除暂停。', primary: 'unblock' },
+  legacy_conflict: { text: '检测到旧版守护服务冲突，已暂停自动认证。请关闭旧版守护后解除暂停。', primary: 'unblock' },
+  legacy_record: { text: '检测到旧版或回退的守护记录，已暂停自动认证。请核验网络和账号状态后解除暂停。', primary: 'unblock' },
+  portal_temporary: { text: '门户暂时异常，已暂停自动认证。请稍后解除暂停，Veyrix 会重新尝试。', primary: 'unblock' },
+  unknown: { text: '自动认证已暂停。确认网络和账号状态后解除暂停，Veyrix 会重新尝试。', primary: 'unblock' },
+}
+
+export function pauseAdvice(reason: string | null | undefined, code?: string | null): PauseAdvice {
+  if (code && pauseAdviceByCode[code]) return pauseAdviceByCode[code]
+  // 旧快照无 paused_code 时的兼容回退；新快照一律走上面的稳定码。
   const value = reason ?? ''
   if (/写入|持久化/.test(value)) {
     return { text: 'Veyrix 无法保存守护状态，已暂停自动认证。请检查磁盘空间和目录权限后解除暂停。', primary: 'unblock' }
@@ -169,7 +227,7 @@ export function statusState(status: GuardStatus | null, now = Date.now(), coreEr
     return { key: 'waiting', name: '等待状态更新', tone: 'neutral', text: '正在等待后台服务报告当前连接。' }
   }
   if (snapshot.paused_reason) {
-    return { key: 'paused', name: '需要处理', tone: 'warning', text: pauseAdvice(snapshot.paused_reason).text }
+    return { key: 'paused', name: '需要处理', tone: 'warning', text: pauseAdvice(snapshot.paused_reason, snapshot.paused_code).text }
   }
   if (!snapshot.enabled) {
     return { key: 'guard_paused', name: '守护已暂停', tone: 'neutral', text: '自动守护已暂停，后台服务仍在运行，可随时恢复。' }

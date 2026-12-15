@@ -27,6 +27,7 @@ import {
   type PluginPermission,
   type PluginSnapshot,
 } from './api'
+import { pluginCommandMessage, pluginIssueMessage } from './plugin-issue'
 import { Button, Surface } from './ui/primitives'
 import './plugin-market.css'
 
@@ -55,33 +56,6 @@ const availabilityText: Record<string, string> = {
   plugin_version_blocked: '此版本已被紧急停用',
   plugin_version_below_minimum: '低于允许的最低版本',
   catalog_expired: '目录已过期',
-}
-
-const marketMessages: Array<[string, string]> = [
-  ['no trusted plugin catalog signing key', '当前构建未配置官方插件信任公钥，无法检查或安装市场插件。'],
-  ['no trusted official plugin signing key', '当前构建未配置官方插件信任公钥，无法安装市场插件。'],
-  ['plugin_catalog_cache_empty', '尚未缓存官方插件目录。'],
-  ['plugin_market_refresh_busy', '插件市场正在刷新，请稍后重试。'],
-  ['plugin_market_operation_busy', '插件市场正在处理其他操作，请稍后重试。'],
-  ['plugin_catalog_changed_during_download', '官方插件目录在下载期间已更新，请重试。'],
-  ['plugin_package_cache_invalid', '插件包缓存无效，请重试。'],
-  ['plugin_catalog_security_floor_corrupt', '插件目录安全基线损坏，已阻止自动修复。'],
-  ['plugin catalog download failed', '官方插件目录下载失败，请检查网络后重试。'],
-  ['plugin catalog verification failed', '官方插件目录校验失败。'],
-  ['plugin catalog cache failed verification', '本机插件目录缓存校验失败，已保留上次有效目录。'],
-  ['plugin catalog cache is unavailable', '本机插件目录缓存不可用。'],
-  ['plugin catalog could not be repaired', '插件目录缓存修复失败。'],
-  ['plugin catalog could not be committed', '插件目录缓存提交失败。'],
-  ['plugin catalog policy could not be published', '插件目录策略保存失败。'],
-  ['plugin market cache failed', '插件市场缓存失败。'],
-  ['plugin package download failed', '插件包下载失败，请检查网络后重试。'],
-  ['plugin download directory is unavailable', '插件下载目录不可用。'],
-  ['plugin download file is unavailable', '插件下载文件不可用。'],
-]
-
-function marketMessage(value: string) {
-  const match = marketMessages.find(([prefix]) => value.includes(prefix))
-  return match ? match[1] : value
 }
 
 function pluginStatus(plugin: InstalledPlugin) {
@@ -369,8 +343,11 @@ export default function PluginCenter({
     }
   }
 
+  // 三组忙碌标志统一互斥：任一操作在途时其余安装/变更入口全部拒绝。
+  const anyBusy = Boolean(busyId || installing || installingMarketId)
+
   async function mutate(id: string, operation: () => Promise<PluginSnapshot>, success: string) {
-    if (busyId) return
+    if (anyBusy) return
     setBusyId(id)
     setError('')
     setNotice('')
@@ -386,7 +363,7 @@ export default function PluginCenter({
   }
 
   async function install() {
-    if (installing || !packagePath.trim()) return
+    if (anyBusy || !packagePath.trim()) return
     setInstalling(true)
     setError('')
     setNotice('')
@@ -403,7 +380,7 @@ export default function PluginCenter({
   }
 
   async function installFromMarket(item: PluginMarketPackage) {
-    if (installingMarketId) return
+    if (anyBusy) return
     setInstallingMarketId(`${item.pluginId}@${item.version}`)
     setError('')
     setNotice('')
@@ -424,12 +401,12 @@ export default function PluginCenter({
   if (view === 'market') {
     const hasPackages = Boolean(marketSnapshot?.packages.length)
     const visibleMarketErrors = (marketSnapshot?.errors ?? []).filter(
-      value => hasPackages || !value.includes('plugin_catalog_cache_empty'),
+      issue => hasPackages || issue.code !== 'plugin_catalog_cache_empty',
     )
     const showTopMarketError =
       Boolean(marketError) &&
       snapshot?.trustConfigured !== false &&
-      (hasPackages || !marketError.includes('plugin_catalog_cache_empty'))
+      (hasPackages || marketError !== 'plugin_catalog_cache_empty')
     return (
       <div className="market-layout" aria-busy={loading || marketLoading || installing || Boolean(installingMarketId)}>
         <Surface className="content-card market-toolbar" variant="clear">
@@ -466,22 +443,22 @@ export default function PluginCenter({
         )}
         {showTopMarketError && (
           <div className="notice warning" role="alert">
-            {marketMessage(marketError)}
+            {pluginCommandMessage(marketError)}
           </div>
         )}
-        {visibleMarketErrors.map(value => (
-          <div className="notice warning" role="alert" key={value}>
-            {marketMessage(value)}
+        {visibleMarketErrors.map((issue, index) => (
+          <div className="notice warning" role="alert" key={`${issue.pluginId ?? ''}-${issue.code}-${index}`}>
+            {pluginIssueMessage(issue)}
           </div>
         ))}
-        {snapshot?.errors.map(value => (
-          <div className="notice warning" role="alert" key={value}>
-            {value}
+        {snapshot?.errors.map((issue, index) => (
+          <div className="notice warning" role="alert" key={`${issue.pluginId ?? ''}-${issue.code}-${index}`}>
+            {pluginIssueMessage(issue)}
           </div>
         ))}
         {error && (
           <div className="notice warning" role="alert">
-            {error}
+            {pluginCommandMessage(error)}
           </div>
         )}
         {notice && (
@@ -673,7 +650,7 @@ export default function PluginCenter({
       </Surface>
       {error && (
         <div className="notice warning" role="alert">
-          {error}
+          {pluginCommandMessage(error)}
         </div>
       )}
       {notice && (
@@ -681,9 +658,9 @@ export default function PluginCenter({
           <CheckCircle2 size={15} /> {notice}
         </div>
       )}
-      {snapshot?.errors.map(value => (
-        <div className="notice warning" role="alert" key={value}>
-          {value}
+      {snapshot?.errors.map((issue, index) => (
+        <div className="notice warning" role="alert" key={`${issue.pluginId ?? ''}-${issue.code}-${index}`}>
+          {pluginIssueMessage(issue)}
         </div>
       ))}
       <section className="market-section">

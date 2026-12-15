@@ -8,10 +8,14 @@ import {
 } from 'lucide-react'
 import mark from '../../assets/brand/png/mark/logo-iris-64.png'
 import { About, useDesktopUpdate } from './About'
-import { api, type PluginMarketSnapshot, type PluginSnapshot, type ProjectLink } from './api'
-import { buildActivityEvents, type ActivityEvent } from './logs'
+import { api, type LogsReply, type PluginMarketSnapshot, type PluginSnapshot, type ProjectLink } from './api'
+import { buildActivityEvents, entriesToLogEntries, type ActivityEvent } from './logs'
 import {
-  canReconnect, changeText, episodeLabels, pauseAdvice, phases, reconnectText, resultText, selectProfile,
+  PAGE_ORDER, STATIC_PAGES, isPluginSurfacePage, pageOrder, parsePageParam, pluginPageId, pluginTheme, surfaceBounds,
+  type Page, type PluginPage, type StaticPage,
+} from './plugin-surface'
+import {
+  canReconnect, changeText, connectivityLabel, episodeLabels, pauseAdvice, phases, portalStateLabel, portalToneFor, reconnectText, resultText, selectProfile,
   statusState, takePassword, toggleDate,
   type Cursor, type Day, type Episode, type GuardChange, type GuardStatus, type Notice, type PortalDiagnosis,
   type Range, type Step, type WifiProfile,
@@ -29,26 +33,8 @@ import './app.css'
 const Trend = lazy(() => import('./Trend'))
 const TrayPopover = lazy(() => import('./TrayPopover'))
 const PluginCenter = lazy(() => import('./PluginCenter'))
-type StaticPage = 'overview' | 'diagnose' | 'market' | 'installed' | 'settings'
-type PluginPage = `plugin:${string}`
-type Page = StaticPage | PluginPage
-const STATIC_PAGES: StaticPage[] = ['overview', 'diagnose', 'market', 'installed', 'settings']
-const PAGE_ORDER: Record<StaticPage, number> = { overview: 0, diagnose: 1, market: 2, installed: 3, settings: 4 }
-
-function pluginPageId(page: Page) {
-  return page.startsWith('plugin:') ? page.slice('plugin:'.length) : null
-}
-
-function pageOrder(page: Page) {
-  return pluginPageId(page) ? 4 : PAGE_ORDER[page as StaticPage]
-}
-
 function initialPageFromUrl(): Page {
-  const param = new URLSearchParams(window.location.search).get('page')
-  if (param?.startsWith('plugin:') && param.length > 'plugin:'.length) return param as PluginPage
-  return param === 'diagnose' || param === 'market' || param === 'installed' || param === 'settings'
-    ? param
-    : 'overview'
+  return parsePageParam(new URLSearchParams(window.location.search).get('page'))
 }
 
 const PAGE_META: Record<StaticPage, { title: string; subtitle: string }> = {
@@ -150,6 +136,9 @@ function App() {
   const ambientTimer = useRef<number | null>(null)
   const lastAmbient = useRef<string>('overview')
   const activePlugin = useRef<string | null>(null)
+  const statusSeq = useRef(0)
+  const pluginsSeq = useRef(0)
+  const marketSeq = useRef(0)
 
   function openProjectLink(link: ProjectLink) {
     void api.openProjectLink(link).catch(() => setNotice({ message: '无法打开默认浏览器', tone: 'warning' }))
@@ -175,7 +164,15 @@ function App() {
   }, [])
 
   const refresh = useCallback(async () => {
-    try { setStatus(await api.status()); setCoreError(false) } catch { setStatus(null); setCoreError(true) }
+    const seq = ++statusSeq.current
+    try {
+      const next = await api.status()
+      if (seq !== statusSeq.current) return
+      setStatus(next); setCoreError(false)
+    } catch {
+      if (seq !== statusSeq.current) return
+      setStatus(null); setCoreError(true)
+    }
   }, [])
 
   const loadProfiles = useCallback(async () => {
@@ -184,32 +181,43 @@ function App() {
   }, [])
 
   const refreshPlugins = useCallback(async () => {
+    const seq = ++pluginsSeq.current
     setPluginsLoading(true)
     try {
-      setPluginSnapshot(await api.plugins())
+      const next = await api.plugins()
+      if (seq !== pluginsSeq.current) return
+      setPluginSnapshot(next)
     } catch {
-      setPluginSnapshot({
-        plugins: [],
-        errors: ['无法读取本机插件状态'],
-        trustConfigured: false,
-      })
+      if (seq !== pluginsSeq.current) return
+      // 拉取失败不等于“未配置信任公钥”：保留上次快照的信任状态与插件列表，只提示不可用。
+      setPluginSnapshot(prev => ({
+        plugins: prev?.plugins ?? [],
+        errors: [{ code: 'plugin_list_unavailable' }],
+        trustConfigured: prev?.trustConfigured ?? true,
+      }))
     } finally {
-      setPluginsLoading(false)
+      if (seq === pluginsSeq.current) setPluginsLoading(false)
     }
   }, [])
 
   const refreshMarket = useCallback(async (force = false) => {
+    const seq = ++marketSeq.current
     setMarketLoading(true)
     setMarketError('')
     try {
       const snapshot = await api.refreshPluginMarket(force)
+      if (seq !== marketSeq.current) return
       setMarketSnapshot(snapshot)
       const local = await api.plugins().catch(() => null)
-      if (local) setPluginSnapshot(local)
+      if (local && seq === marketSeq.current) {
+        pluginsSeq.current += 1
+        setPluginSnapshot(local)
+      }
     } catch (reason) {
+      if (seq !== marketSeq.current) return
       setMarketError(reason instanceof Error ? reason.message : String(reason))
     } finally {
-      setMarketLoading(false)
+      if (seq === marketSeq.current) setMarketLoading(false)
     }
   }, [])
 
@@ -235,9 +243,9 @@ function App() {
     const attention = listen('guard-attention', () => { setAttention(true); void refresh() })
     const navEvent = listen<string>('navigate-page', event => {
       const target = event.payload
-      if (target === 'overview' || target === 'diagnose' || target === 'market' || target === 'installed' || target.startsWith('plugin:')) {
-        navigate(target as Page)
-      }
+      const parsed = parsePageParam(target)
+      if (parsed === 'overview' && target !== 'overview') return
+      navigate(parsed)
     })
     const maxEvent = listen<boolean>('window-maximized', event => {
       setMaximized(Boolean(event.payload))
@@ -287,7 +295,12 @@ function App() {
       const result = await api.reconnect()
       setNotice({ message: reconnectText(result, status), tone: result === 'issued' ? 'good' : 'warning' })
     }
-    catch { setNotice({ message: '重连接口暂不可用', tone: 'warning' }) }
+    catch (reason) {
+      const message = reason instanceof Error && reason.message === 'Veyrix 核心组件不可用'
+        ? '无法连接核心组件，请重新安装 Veyrix'
+        : '重连接口暂不可用'
+      setNotice({ message, tone: 'warning' })
+    }
     finally { setBusy(false); void refresh() }
   }
 
@@ -308,15 +321,15 @@ function App() {
     if (!panel) return
     activePlugin.current = pluginId
     const rect = panel.getBoundingClientRect()
-    void api.openPluginView(pluginId, {
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-    }).then(() => api.setPluginViewTheme(
-      pluginId,
-      document.documentElement.dataset.theme ?? 'system',
-    )).catch(reason => {
+    let cancelled = false
+    const opening = api.openPluginView(pluginId, surfaceBounds(rect)).then(() => {
+      if (cancelled) return undefined
+      return api.setPluginViewTheme(
+        pluginId,
+        pluginTheme(document.documentElement.dataset.theme),
+      )
+    }).catch(reason => {
+      if (cancelled) return
       setNotice({
         message: reason instanceof Error ? `无法打开插件：${reason.message}` : '无法打开插件页面',
         tone: 'warning',
@@ -324,8 +337,12 @@ function App() {
       navigate('installed')
     })
     return () => {
+      cancelled = true
       if (activePlugin.current === pluginId) activePlugin.current = null
-      void api.closePluginView(pluginId).catch(() => undefined)
+      // 等 open 落地后再 close，避免并发命令乱序留下无人关闭的孤儿 WebView。
+      void opening.catch(() => undefined)
+        .then(() => api.closePluginView(pluginId))
+        .catch(() => undefined)
     }
   }, [navigate, page])
 
@@ -339,12 +356,7 @@ function App() {
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
         const rect = panel.getBoundingClientRect()
-        void api.setPluginViewBounds(pluginId, {
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
-        }).catch(() => undefined)
+        void api.setPluginViewBounds(pluginId, surfaceBounds(rect)).catch(() => undefined)
       })
     }
     const observer = new ResizeObserver(update)
@@ -363,7 +375,7 @@ function App() {
     if (!pluginId) return
     const root = document.documentElement
     const sync = () => {
-      void api.setPluginViewTheme(pluginId, root.dataset.theme ?? 'system').catch(() => undefined)
+      void api.setPluginViewTheme(pluginId, pluginTheme(root.dataset.theme)).catch(() => undefined)
     }
     const observer = new MutationObserver(sync)
     observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
@@ -377,11 +389,11 @@ function App() {
     if (!pluginSnapshot.plugins.some(plugin => plugin.id === active)) navigate('installed')
   }, [navigate, page, pluginSnapshot])
 
-  const pluginPage = page === 'market' || page === 'installed' || Boolean(pluginPageId(page))
+  const pluginPage = isPluginSurfacePage(page)
   const setup = configure && !pluginPage
   const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
-  const advice = signal.key === 'paused' ? pauseAdvice(snapshot?.paused_reason) : null
+  const advice = signal.key === 'paused' ? pauseAdvice(snapshot?.paused_reason, snapshot?.paused_code) : null
   const showAttention = attention && signal.key === 'paused' && !setup && page !== 'overview'
   const activeNav = setup ? null : page
   const navPill = useActivePill(pluginPage ? (pluginsOpen ? null : 'plugins') : activeNav)
@@ -1065,14 +1077,7 @@ function Diagnosis() {
   const incomplete = '检测未完成'
   const wifiTone: DiagTone = diagnosing ? 'running' : !result ? 'warning' : result.link ? 'good' : 'warning'
   const netTone: DiagTone = diagnosing ? 'running' : !result?.internet ? 'warning' : result.internet.online ? 'good' : 'warning'
-  const portalState = result?.portal?.state?.toLowerCase() ?? ''
-  const portalTone: DiagTone = diagnosing
-    ? 'running'
-    : !result?.portal
-      ? 'warning'
-      : /(online|not_required|authenticated|ok|bypass)/.test(portalState) || result.internet?.online
-        ? 'good'
-        : 'warning'
+  const portalTone: DiagTone = portalToneFor(result, diagnosing)
 
   return (
     <>
@@ -1104,7 +1109,7 @@ function Diagnosis() {
           icon={<Activity size={18} />}
           title="网卡直连外网"
           value={result?.internet ? (result.internet.online ? '外网可达' : '外网检查未通过') : result ? '未取得外网检查结果' : incomplete}
-          detail={result?.internet?.connectivity}
+          detail={connectivityLabel(result?.internet?.connectivity)}
           tone={netTone}
           runId={runId}
           delayIndex={1}
@@ -1112,7 +1117,7 @@ function Diagnosis() {
         <DiagnosticCard
           icon={<Shield size={18} />}
           title="Dr.COM 门户"
-          value={result?.portal?.summary ?? result?.portal?.state ?? (result ? '未取得门户状态' : incomplete)}
+          value={result?.portal?.summary ?? (result?.portal ? portalStateLabel(result.portal.portal_state) : result ? '未取得门户状态' : incomplete)}
           tone={portalTone}
           runId={runId}
           delayIndex={2}
@@ -1152,7 +1157,7 @@ type RawFilter = 'all' | 'issues'
 
 function RecentLogsCard() {
   const [open, setOpen] = useState(false)
-  const [logs, setLogs] = useState<string[] | null>(null)
+  const [logs, setLogs] = useState<LogsReply | null>(null)
   const [loading, setLoading] = useState(false)
   const [view, setView] = useState<LogViewMode>('summary')
   const [rawFilter, setRawFilter] = useState<RawFilter>('all')
@@ -1162,7 +1167,7 @@ function RecentLogsCard() {
   const loadLogs = useCallback(async () => {
     setLoading(true)
     try { setLogs(await api.logs()) }
-    catch { setLogs([]) }
+    catch { setLogs({ requested_lines: 0, count: 0, entries: [], events: [] }) }
     finally { setLoading(false) }
   }, [])
 
@@ -1179,21 +1184,25 @@ function RecentLogsCard() {
     if (next && logs === null && !loading) void loadLogs()
   }
 
-  const analyzed = useMemo(() => buildActivityEvents(logs ?? []), [logs])
+  const analyzed = useMemo(() => {
+    const events = logs?.events ?? []
+    // 旧核心没有 events 时回退解析 entries，避免日志面板整体空白。
+    return buildActivityEvents(events.length > 0 ? events : entriesToLogEntries(logs?.entries ?? []))
+  }, [logs])
   const filteredRaw = useMemo(() => {
     const ordered = [...analyzed.parsed].reverse()
-    return rawFilter === 'issues' ? ordered.filter(line => line.level !== 'INFO' || (line.state && line.state !== '校园网在线')) : ordered
+    return rawFilter === 'issues' ? ordered.filter(line => line.fault) : ordered
   }, [analyzed.parsed, rawFilter])
 
   const issueRawCount = useMemo(
-    () => analyzed.parsed.filter(line => line.level !== 'INFO' || (line.state && line.state !== '校园网在线')).length,
+    () => analyzed.parsed.filter(line => line.fault).length,
     [analyzed.parsed],
   )
 
   async function copyLogs() {
-    if (!logs?.length) return
+    if (!logs?.entries.length) return
     try {
-      await navigator.clipboard.writeText(logs.join('\n'))
+      await navigator.clipboard.writeText(logs.entries.join('\n'))
       setCopied(true)
       if (copyTimer.current) clearTimeout(copyTimer.current)
       copyTimer.current = window.setTimeout(() => setCopied(false), 1800)
@@ -1249,7 +1258,7 @@ function RecentLogsCard() {
           />
           <Button
             size="sm"
-            disabled={!open || !logs?.length}
+            disabled={!open || !logs?.entries.length}
             icon={copied ? <Check size={13} className="symbol-pop" /> : <Copy size={13} />}
             onClick={() => { void copyLogs() }}
           >
@@ -1265,7 +1274,7 @@ function RecentLogsCard() {
               <Spinner size="sm" aria-hidden="true" />
               <span>正在读取最近运行日志…</span>
             </div>
-          ) : !logs?.length ? (
+          ) : !logs?.entries.length ? (
             <div className="logs-empty fade-swap">
               <FileText size={20} aria-hidden="true" />
               <span>暂无运行日志</span>
@@ -1292,7 +1301,7 @@ function RecentLogsCard() {
                 >
                   仅异常 <span className="tabular">{issueRawCount}</span>
                 </button>
-                <span className="raw-order-hint">按最新时间倒序 · 共 {logs.length} 行</span>
+                <span className="raw-order-hint">按最新时间倒序 · 共 {logs.entries.length} 行</span>
               </div>
               <div key={rawFilter} className="raw-log-scroll fade-swap" role="log" aria-label="原始运行日志">
                 {filteredRaw.length ? filteredRaw.map(line => (

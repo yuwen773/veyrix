@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  canReconnect, changeText, pauseAdvice, reconnectText, selectProfile, statusState, takePassword, toggleDate,
-  type GuardSnapshot, type GuardStatus,
+  canReconnect, changeText, connectivityLabel, pauseAdvice, portalStateLabel, portalToneFor, reconnectText, selectProfile, statusState, takePassword, toggleDate,
+  type GuardSnapshot, type GuardStatus, type PortalDiagnosis,
 } from './model'
 
 const live: GuardSnapshot = {
@@ -39,6 +39,12 @@ describe('pause advice', () => {
     expect(pauseAdvice('本次断网的认证提交次数已达上限').primary).toBe('unblock')
     expect(pauseAdvice('写入守卫状态失败，已安全暂停：磁盘已满').primary).toBe('unblock')
     expect(pauseAdvice('守卫状态文件缺失或无法验证').primary).toBe('none')
+  })
+
+  it('prefers the stable paused_code over the free-text reason', () => {
+    expect(pauseAdvice('写入失败', 'state_unreadable').primary).toBe('none')
+    expect(pauseAdvice('whatever raw echo', 'credentials_rejected').primary).toBe('credentials')
+    expect(pauseAdvice('whatever', 'unknown_code').primary).toBe('unblock')
   })
 
   it('explains the pause without echoing the raw reason', () => {
@@ -84,6 +90,32 @@ describe('change results', () => {
 it('selects and clears a zero-event day with the same date toggle', () => {
   expect(toggleDate(null, '2026-12-07')).toBe('2026-12-07')
   expect(toggleDate('2026-12-07', '2026-12-07')).toBeNull()
+})
+
+describe('portal diagnosis rendering', () => {
+  const diagnosis = (portal_state: NonNullable<PortalDiagnosis['portal']>['portal_state'], online: boolean): PortalDiagnosis => ({
+    target_found: true,
+    link: null,
+    internet: { online, connectivity: 'DnsFailure' },
+    portal: { portal_state, summary: '', gateway_ready_for_login: portal_state === 'NeedsLogin' },
+  })
+
+  it('tones purely by portal_state, using internet only when unknown', () => {
+    expect(portalToneFor(diagnosis('LoggedIn', false), false)).toBe('good')
+    expect(portalToneFor(diagnosis('NeedsLogin', true), false)).toBe('warning')
+    expect(portalToneFor(diagnosis('Unknown', true), false)).toBe('good')
+    expect(portalToneFor(diagnosis('Unknown', false), false)).toBe('warning')
+    expect(portalToneFor(null, false)).toBe('warning')
+    expect(portalToneFor(diagnosis('LoggedIn', true), true)).toBe('running')
+  })
+
+  it('labels connectivity kinds and portal states in Chinese', () => {
+    expect(connectivityLabel('DnsFailure')).toBe('DNS 解析故障（IP 链路可达）')
+    expect(connectivityLabel('Online')).toBe('外网在线')
+    expect(connectivityLabel(undefined)).toBeUndefined()
+    expect(portalStateLabel('NeedsLogin')).toBe('需要登录')
+    expect(portalStateLabel('LoggedIn')).toBe('已登录')
+  })
 })
 
 it('clears the password field synchronously when taking its value', () => {

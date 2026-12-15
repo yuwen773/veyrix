@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { GuardChange, GuardStatus, HistoryQuery, HistoryReply, PortalDiagnosis, WifiProfile } from './model'
 
-type Envelope<T> = { ok: boolean; data?: T; error?: { message?: string } }
+type Envelope<T> = { ok: boolean; data?: T; error?: { code?: string; message?: string } }
 export type DesktopUpdate = { tag: string; version: string; prerelease: boolean }
 export type ProjectLink = 'repository' | 'changelog' | 'issues' | { release: string }
 export type PluginPermission =
@@ -12,6 +12,7 @@ export type PluginPermission =
   | 'windows_service'
   | 'apps_launch_known'
 export type PluginContribution = { id: string; label: string; page: string }
+export type PluginIssue = { code: string; detail?: string; pluginId?: string }
 export type InstalledPlugin = {
   id: string
   name: string
@@ -28,7 +29,7 @@ export type InstalledPlugin = {
 }
 export type PluginSnapshot = {
   plugins: InstalledPlugin[]
-  errors: string[]
+  errors: PluginIssue[]
   trustConfigured: boolean
 }
 export type PluginMarketPackage = {
@@ -53,11 +54,50 @@ export type PluginMarketSnapshot = {
   expiresAtUnixMs: number
   checkedAtUnixMs: number
   packages: PluginMarketPackage[]
-  errors: string[]
+  errors: PluginIssue[]
 }
 export type PluginViewBounds = { x: number; y: number; width: number; height: number }
+export type LogEventKind =
+  | 'generic'
+  | 'state'
+  | 'recovery'
+  | 'connectivity_recovery'
+  | 'portal_auth'
+  | 'wifi_action'
+  | 'pause'
+  | 'diagnostic'
+export type LogTopic = 'dns' | 'http' | 'portal' | 'wifi' | 'pause' | 'auth'
+export type LogEntry = {
+  date: string
+  time: string
+  timestamp_ms: number
+  level: 'INFO' | 'WARN' | 'ERROR'
+  message: string
+  kind: LogEventKind
+  state: string | null
+  state_code?: string | null
+  wifi: string | null
+  wifi_code?: string | null
+  detail: string | null
+  duration_seconds: number | null
+  topics: LogTopic[]
+  recovered: boolean
+  fault: boolean
+}
+export type LogsReply = {
+  requested_lines: number
+  count: number
+  entries: string[]
+  events: LogEntry[]
+}
+export type CoreError = Error & { code?: string }
+
 function extract<T>(envelope: Envelope<T>): T {
-  if (!envelope.ok || envelope.data === undefined) throw new Error(envelope.error?.message ?? '读取结果失败')
+  if (!envelope.ok || envelope.data === undefined) {
+    const error = new Error(envelope.error?.message ?? '读取结果失败') as CoreError
+    error.code = envelope.error?.code
+    throw error
+  }
   return envelope.data
 }
 
@@ -66,7 +106,7 @@ export const api = {
   wifi: async () => extract(await invoke<Envelope<{ profiles: WifiProfile[] }>>('wifi_profiles')).profiles,
   history: (query: HistoryQuery) => invoke<HistoryReply>('history', { query }),
   diagnose: async () => extract(await invoke<Envelope<PortalDiagnosis>>('diagnose')),
-  logs: async () => extract(await invoke<Envelope<{ entries: string[] }>>('recent_logs')).entries,
+  logs: async () => extract(await invoke<Envelope<LogsReply>>('recent_logs')),
   reconnect: () => invoke<string>('reconnect'),
   change: (request: GuardChange) => invoke<string>('apply_guard_change', { request }),
   exportDiagnostic: () => invoke<string>('export_diagnostic'),
