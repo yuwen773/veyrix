@@ -1,0 +1,40 @@
+name: Bug Report / 问题反馈
+description: 反馈 Veyrix 服务、桌面端或插件托管中的异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请确认未包含真实的校园网账号密码或敏感个人凭据。只读诊断命令 `veyrix diagnose` 默认不包含凭据。
+
+  - type: input
+    id: version
+    attributes:
+      label: Veyrix 版本
+      placeholder: "例如：v0.4.0（桌面安装包 / 便携包 / 独立 CLI）"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本与网络环境
+      placeholder: "例如：Windows 11 24H2，同时运行 Mihomo TUN"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 发生了什么？你期望的行为是什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏诊断输出或截图（可选）
+      description: 可粘贴 `veyrix diagnose` 或脱敏日志片段，请勿包含任何明文账号密码。
+      render: text

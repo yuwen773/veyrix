@@ -800,6 +800,32 @@ button {
   margin-bottom: 36px;
 }
 
+.plugins-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px 28px;
+  margin-bottom: 36px;
+}
+
+.plugins-head .section-sub {
+  max-width: 62ch;
+}
+
+.inline-link {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: light-dark(rgb(104 59 162 / 0.36), rgb(215 188 255 / 0.42));
+  transition: color var(--dur-micro) var(--ease-out), text-decoration-color var(--dur-micro) var(--ease-out);
+}
+
+.inline-link:hover {
+  color: var(--accent);
+  text-decoration-color: currentColor;
+}
+
 .editions-stage {
   position: relative;
   isolation: isolate;

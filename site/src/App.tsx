@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Button, Glass, SegmentedControl, Switch } from 'glisse'
 import {
+  Activity,
   AlertTriangle,
   AppWindow,
   BookOpen,
@@ -12,8 +13,10 @@ import {
   KeyRound,
   Menu,
   Moon,
+  Puzzle,
   Radio,
   RefreshCw,
+  Rocket,
   Search,
   ShieldCheck,
   Sun,
@@ -49,6 +52,10 @@ interface ScenarioView {
 const RELEASES_URL = 'https://github.com/yuwen773/veyrix/releases'
 const REPO_URL = 'https://github.com/yuwen773/veyrix'
 const DOCS_URL = 'https://github.com/yuwen773/veyrix/blob/main/README.md'
+const PLUGINS_REPO_URL = 'https://github.com/yuwen773/veyrix-plugins'
+const PRIVACY_URL = 'https://github.com/yuwen773/veyrix/blob/main/PRIVACY.md'
+const SIGNING_URL = 'https://github.com/yuwen773/veyrix/blob/main/docs/CODE_SIGNING.md'
+const SECURITY_URL = 'https://github.com/yuwen773/veyrix/blob/main/SECURITY.md'
 
 function buildScenario(id: ScenarioId, allowActiveDisconnect: boolean): ScenarioView {
   switch (id) {
@@ -239,7 +246,7 @@ const COMMANDS: Record<CmdId, { label: string; text: string }> = {
   verify: {
     label: 'PowerShell (核验下载哈希)',
     text: `Get-Content SHA256SUMS.txt
-Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.0-rc.1_x64-setup.exe"`,
+Get-FileHash -Algorithm SHA256 ".\\Veyrix_0.4.0_x64-setup.exe"`,
   },
 }
 
@@ -329,6 +336,9 @@ export function App() {
                 <a href="#editions">两种形态</a>
               </li>
               <li>
+                <a href="#plugins">插件生态</a>
+              </li>
+              <li>
                 <a href="#deploy">快速部署</a>
               </li>
             </ul>
@@ -387,6 +397,11 @@ export function App() {
                   </a>
                 </li>
                 <li>
+                  <a href="#plugins" onClick={() => setMobileOpen(false)}>
+                    插件生态
+                  </a>
+                </li>
+                <li>
                   <a href="#deploy" onClick={() => setMobileOpen(false)}>
                     快速部署
                   </a>
@@ -420,7 +435,7 @@ export function App() {
               </h1>
               <div className="hero-aside">
                 <p className="hero-lead">
-                  面向 Windows 的原生 Rust 校园网自愈守护服务与 Glisse 液态玻璃桌面端。绕过 TUN 代理干扰，无人值守恢复校园 Wi-Fi 与 Dr.COM 认证。
+                  面向 Windows 的原生 Rust 校园网自愈守护服务、Glisse 液态玻璃桌面端与官方签名插件平台。绕过 TUN 代理干扰，无人值守恢复校园 Wi-Fi 与 Dr.COM 认证。
                 </p>
                 <div className="hero-cta">
                   <a className="btn-link-wrap" href={RELEASES_URL}>
@@ -503,8 +518,8 @@ export function App() {
                     智能拉回主网，礼让手机热点
                   </h3>
                   <p>
-                    开机停留在 Windows 登录界面即以系统服务运行。系统漂移到其他校内热点时自动拉回主校园 SSID；切换到{' '}
-                    <code className="inline-code">ignore_profiles</code> 礼让名单中的手机热点时主动让权。
+                    开机停留在 Windows 登录界面即以系统服务运行。系统漂移到其他校内热点时自动拉回主校园 SSID；桌面端可从已保存 Wi-Fi 列表中一键勾选礼让热点（同步写入{' '}
+                    <code className="inline-code">ignore_profiles</code>），切回手机热点时主动让权。
                   </p>
                 </article>
 
@@ -640,12 +655,16 @@ export function App() {
                   </li>
                   <li>
                     <Check size={16} aria-hidden="true" />
-                    <span>支持一键受控重连，已连但无网时主动打破假死且不耗自动额度。</span>
+                    <span>内置官方签名插件市场，ECDSA P-256 本地验签，支持在线安装与拖放 <code className="inline-code">.vxp</code> 验证。</span>
+                  </li>
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>支持礼让热点一键勾选与一键受控重连，打破假死且不消耗自动额度。</span>
                   </li>
                 </ul>
                 <div className="artifact-strip">
-                  <span>当前用户安装包 / 绿色便携包</span>
-                  <code>Veyrix_0.4.0-rc.1_x64-setup.exe</code>
+                  <span>当前用户安装包 / 绿色便携包（v0.4.0）</span>
+                  <code>Veyrix_0.4.0_x64-setup.exe</code>
                   <code>veyrix-desktop-portable-x64.zip</code>
                 </div>
               </Glass>
@@ -682,9 +701,95 @@ export function App() {
                   </li>
                 </ul>
                 <div className="artifact-strip">
-                  <span>独立核心包与统一校验清单</span>
-                  <code>veyrix-v0.4.0-rc.1-x86_64-pc-windows-msvc.zip</code>
+                  <span>独立核心包与统一校验清单（v0.4.0）</span>
+                  <code>veyrix-v0.4.0-x86_64-pc-windows-msvc.zip</code>
                   <code>SHA256SUMS.txt</code>
+                </div>
+              </Glass>
+            </div>
+          </div>
+        </section>
+
+        <section id="plugins" className="band">
+          <div className="wrap">
+            <div className="plugins-head">
+              <div>
+                <h2 className="section-heading">官方签名插件，按需扩展桌面能力。</h2>
+                <p className="section-sub">
+                  插件与核心守护服务完全解耦并运行在独立进程中。桌面端内置 <code className="inline-code">official-v1</code>（ECDSA P-256）信任根，安装前自动校验签名、哈希与权限清单。
+                </p>
+              </div>
+              <a className="btn-link-wrap" href={PLUGINS_REPO_URL}>
+                <Button
+                  variant="glass"
+                  size="md"
+                  className="cta-compact"
+                  icon={<Puzzle size={15} />}
+                  tabIndex={-1}
+                >
+                  浏览插件仓库
+                </Button>
+              </a>
+            </div>
+
+            <div className="editions-stage">
+              <Glass variant="regular" interactive className="veyrix-glass edition-glass">
+                <div className="edition-header">
+                  <div>
+                    <h3>流量监控</h3>
+                    <p>按当前登录用户观察 TUN 应用实时流量与异常事件</p>
+                  </div>
+                  <span className="edition-badge" aria-hidden="true">
+                    <Activity size={20} />
+                  </span>
+                </div>
+                <ul className="edition-list">
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>实时概览、应用速率排行、24 小时历史趋势与异常连接记录一目了然。</span>
+                  </li>
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>只汇总已归属应用，不伪造零值，也不修改任何代理规则。</span>
+                  </li>
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>同样采用 Glisse 液态玻璃界面，与主应用视觉与交互语言保持一致。</span>
+                  </li>
+                </ul>
+                <div className="artifact-strip">
+                  <span>官方签名插件 · official-v1</span>
+                  <code>official.traffic-monitor · v1.0.0</code>
+                </div>
+              </Glass>
+
+              <Glass variant="regular" interactive className="veyrix-glass edition-glass">
+                <div className="edition-header">
+                  <div>
+                    <h3>远程开发启动器</h3>
+                    <p>按每日计划在后台可靠唤醒本地远程与开发工具</p>
+                  </div>
+                  <span className="edition-badge" aria-hidden="true">
+                    <Rocket size={20} />
+                  </span>
+                </div>
+                <ul className="edition-list">
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>受监管后台按时间点自动拉起已识别的 UU远程、T3 Code 等授权应用。</span>
+                  </li>
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>支持自定义液态玻璃时间选择器、随时清除计划或一键立即启动。</span>
+                  </li>
+                  <li>
+                    <Check size={16} aria-hidden="true" />
+                    <span>严格最小权限：仅启动已核验本地程序，不登录账号，也不改动网络配置。</span>
+                  </li>
+                </ul>
+                <div className="artifact-strip">
+                  <span>官方签名插件 · official-v1</span>
+                  <code>official.remote-dev-launcher · v0.1.0</code>
                 </div>
               </Glass>
             </div>
@@ -700,7 +805,11 @@ export function App() {
                 断网焦虑交给后台。
               </h2>
               <p>
-                所有发行产物均附带统一 SHA-256 校验清单。零遥测、零静默更新，配置、加密凭据与 14 日恢复记录全部留在你的本机。
+                所有发行产物均由 GitHub Actions 双独立目录确定性构建，附带统一{' '}
+                <code className="inline-code">SHA256SUMS.txt</code> 校验清单与官方插件{' '}
+                <code className="inline-code">ECDSA P-256</code> 签名（详见{' '}
+                <a className="inline-link" href={SIGNING_URL}>签名与校验说明</a>）。零遥测、零静默更新，配置、加密凭据与 14 日恢复记录全部留在你的本机（详见{' '}
+                <a className="inline-link" href={PRIVACY_URL}>隐私声明</a>）。
               </p>
               <div className="hero-cta">
                 <a className="btn-link-wrap" href={RELEASES_URL}>
@@ -780,8 +889,10 @@ export function App() {
           <div className="footer-nav">
             <a href={REPO_URL}>GitHub</a>
             <a href={RELEASES_URL}>Releases</a>
-            <a href="https://github.com/yuwen773/veyrix/blob/main/docs/RELEASE_SPEC.md">发行规范</a>
-            <a href="https://github.com/yuwen773/veyrix/blob/main/docs/ROADMAP.md">演进路线</a>
+            <a href={PLUGINS_REPO_URL}>官方插件</a>
+            <a href={SIGNING_URL}>代码签名</a>
+            <a href={PRIVACY_URL}>隐私声明</a>
+            <a href={SECURITY_URL}>安全策略</a>
           </div>
         </div>
       </footer>

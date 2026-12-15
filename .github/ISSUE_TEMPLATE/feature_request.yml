@@ -1,0 +1,20 @@
+name: Feature Request / 功能建议
+description: 提出新功能、体验改进或校园网兼容性建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 这个改进希望解决什么实际问题？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 描述你期望的交互、CLI 行为或插件能力。
+    validations:
+      required: true

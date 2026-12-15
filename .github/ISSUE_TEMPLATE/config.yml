@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability / 安全漏洞私密上报
+    url: https://github.com/yuwen773/veyrix/security/advisories/new
+    about: 请勿在公开 Issue 中披露安全漏洞，使用 GitHub Security Advisories 私密上报
+  - name: Official Plugins Repository / 官方插件仓库
+    url: https://github.com/yuwen773/veyrix-plugins
+    about: 流量监控、远程开发启动器等官方签名插件的源码与问题反馈
+  - name: Privacy Policy / 隐私声明
+    url: https://github.com/yuwen773/veyrix/blob/main/PRIVACY.md
+    about: 查看 Veyrix 的本地存储与零遥测隐私边界说明

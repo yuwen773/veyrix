@@ -35,7 +35,7 @@ Get-FileHash -Algorithm SHA256 .\Veyrix_0.4.0_x64-setup.exe
 
 适合公开发布的 MIT 开源项目，审核通过后免费获得受 Windows 信任的 Authenticode 签名与时间戳。
 
-1. 在 `https://signpath.org` 提交开源项目申请（需仓库公开、MIT 许可证、CI 构建可复现、明确安全策略）。
+1. 在 `https://signpath.org` 提交开源项目申请（需仓库公开、MIT 许可证、CI 构建可复现、明确安全策略，并具备一定公开社区可见度与活跃度；项目成长后可重新申请）。
 2. 在 SignPath 控制台建立 `veyrix` 项目与审批策略，并将 GitHub Actions 设为 Artifact Submitter。
 3. 在仓库 Settings → Secrets 添加 `SIGNPATH_API_TOKEN`，在 `.github/workflows/release.yml` 的打包完成后、`gh release create` 之前调用 `signpath/github-action-submit-signing-request` 签发 `veyrix.exe`、`veyrix-bootstrap.exe`、`veyrix-desktop.exe` 与 `Veyrix_<ver>_x64-setup.exe`，再重新生成 `SHA256SUMS.txt`。
 
