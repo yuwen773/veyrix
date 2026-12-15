@@ -3,7 +3,6 @@ use std::net::Ipv4Addr;
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_INVALID_STATE, ERROR_SUCCESS, HANDLE,
 };
@@ -22,37 +21,7 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::core::GUID;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WifiProfile {
-    pub interface_id: String,
-    pub interface_name: String,
-    pub name: String,
-    pub all_users: bool,
-    pub connected: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WifiState {
-    Unavailable,
-    Disconnected,
-    Associating,
-    WaitingForAddress,
-    Ready,
-    OtherProfile(String),
-}
-
-impl WifiState {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Unavailable => "网卡未就绪".to_string(),
-            Self::Disconnected => "未连接".to_string(),
-            Self::Associating => "正在关联/认证".to_string(),
-            Self::WaitingForAddress => "已关联，等待 DHCP/IPv4".to_string(),
-            Self::Ready => "已连接".to_string(),
-            Self::OtherProfile(name) => format!("已连接到其他配置（{name}）"),
-        }
-    }
-}
+pub use veyrix_proto::{WifiProfile, WifiState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiLink {

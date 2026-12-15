@@ -15,62 +15,8 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const NO_DNS_LIVENESS_URLS: [&str; 2] = ["https://223.5.5.5/", "https://1.1.1.1/"];
 const PORTAL_REDIRECT_KEYWORDS: [&str; 4] = ["drcom", "portal", "webauth", "srun"];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProbeStatus {
-    Passed,
-    HijackSuspected,
-    HttpStatus(u16),
-    ContentMismatch,
-    TlsError,
-    Timeout,
-    /// 域名解析失败。DNS 故障与物理链路假死必须严格分离，策略层据此免除主动断线。
-    DnsError,
-    TransportError,
-    TcpUnreachable,
-}
-
-impl ProbeStatus {
-    pub fn is_transport_unreachable(&self) -> bool {
-        matches!(self, Self::TcpUnreachable)
-    }
-}
-
-/// 互联网外网探测的结构化分类，防止将单点 DNS、混合异常或 HTTP/TLS 故障误判为 Wi-Fi 物理假死。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConnectivityKind {
-    /// 至少一条 HTTPS robots.txt 探针通过。
-    Online,
-    /// 全部探针栽在 DNS，且至少一个无域名公网 IP 探针有响应（纯 DNS / WFP 53 拦截）。
-    DnsFailure,
-    /// 全部探针栽在 DNS，且无域名公网 IP 探针也未获响应（连通性未知，无链路假死独立证据）。
-    ConnectivityUnknown,
-    /// 混合失败（部分探针 DNS 失败，部分非 DNS 失败）；结论不充分，不得主动断线。
-    MixedFailure,
-    /// DNS 已解析成功，但失败来自 TLS/HTTP 状态码/门户劫持/正文不匹配；不得直接视为物理链路假死。
-    HttpOrTlsFailure,
-    /// 全部探针均已越过 DNS 阶段，且全部表现为超时或 TCP 连接失败。
-    TransportUnreachable,
-}
-
-impl ConnectivityKind {
-    pub fn is_dns_unresolved(self) -> bool {
-        matches!(
-            self,
-            Self::DnsFailure | Self::ConnectivityUnknown | Self::MixedFailure
-        )
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Online => "外网在线",
-            Self::DnsFailure => "DNS 解析故障（IP 链路可达）",
-            Self::ConnectivityUnknown => "DNS 全部失败且连通性未知",
-            Self::MixedFailure => "DNS/传输混合异常",
-            Self::HttpOrTlsFailure => "HTTP/TLS 或门户拦截异常",
-            Self::TransportUnreachable => "外网传输不可达",
-        }
-    }
-}
+pub use veyrix_proto::ConnectivityKind;
+pub use veyrix_proto::ProbeStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeResult {

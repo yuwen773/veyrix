@@ -5,6 +5,7 @@ mod history;
 mod history_pipe;
 mod interlock;
 mod json_out;
+mod login;
 mod net;
 mod policy;
 mod portal;

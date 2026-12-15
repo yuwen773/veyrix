@@ -41,22 +41,7 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PortalState {
-    Unknown,
-    LoggedIn,
-    NeedsLogin,
-}
-
-impl PortalState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Unknown => "未知",
-            Self::LoggedIn => "已登录",
-            Self::NeedsLogin => "需要登录",
-        }
-    }
-}
+pub use veyrix_proto::{PortalDiagnosis, PortalState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayContext {
@@ -186,18 +171,6 @@ impl PortalInspection {
             None => "请求失败",
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PortalDiagnosis {
-    pub portal_state: PortalState,
-    pub address_source: String,
-    pub has_client_ipv4: bool,
-    pub gateway_redirect_seen: bool,
-    pub gateway_ready_for_login: bool,
-    pub config_flags_ok: bool,
-    pub summary: String,
-    pub elapsed_ms: u64,
 }
 
 pub fn is_supported_portal_origin(origin: &str) -> bool {

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -12,17 +13,20 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use veyrix_proto::{StepKind, StepResult};
+use veyrix_proto::{LogEventFields, LogEventKind, LogTopic, StepKind, StepResult};
 
 use crate::history::{Cause, Event, History};
 use crate::interlock::{self, GuardianLease, InstallLease};
-use crate::json_out::{EXPERIMENTAL_SCHEMA_VERSION, EffectiveConfigSummary};
-use crate::net::{DirectHttpClient, HttpTransport};
+use crate::json_out::EXPERIMENTAL_SCHEMA_VERSION;
+use crate::login::{LegacyChecker, LoginTransaction};
+use crate::net::{DirectHttpClient, HttpTransport, TransportError};
 use crate::policy::{Observation, RecoveryAction, RecoveryPolicy};
-use crate::portal::{self, AuthTrace, LoginOutcome, PortalState, VerifiedPortalAddress};
+use crate::portal::{self, AuthTrace, LoginOutcome, PortalState};
 use crate::power::PowerGuard;
 use crate::probe::{self, ConnectivityKind, InternetCheck};
-use crate::store::{LOG_PRUNE_INTERVAL, PortalNetwork, StatusSnapshot, Store};
+use crate::store::{
+    LOG_PRUNE_INTERVAL, PortalAddressHistory, PortalNetwork, StatusSnapshot, Store,
+};
 use crate::wifi::{NativeWifi, WifiActionResult, WifiBackend, WifiLink, WifiState};
 
 pub const SERVICE_NAME: &str = "Veyrix";
@@ -229,15 +233,44 @@ pub fn run_foreground(store: Store) -> Result<()> {
     Ok(())
 }
 
-type LegacyChecker = Box<dyn Fn() -> Option<String> + Send>;
+/// 构造绑定到当前 Wi-Fi 链路的 HTTP 传输；生产与测试共用同一条 seam。
+pub trait HttpTransportProvider: Send + Sync {
+    fn connect(
+        &self,
+        link: &WifiLink,
+        history: PortalAddressHistory,
+    ) -> Result<Box<dyn HttpTransport>, TransportError>;
+}
+
+struct DirectHttpProvider;
+
+impl HttpTransportProvider for DirectHttpProvider {
+    fn connect(
+        &self,
+        link: &WifiLink,
+        history: PortalAddressHistory,
+    ) -> Result<Box<dyn HttpTransport>, TransportError> {
+        let mut client = DirectHttpClient::from_link(link)?;
+        client.portal_history = Some(history);
+        Ok(Box::new(client))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct HttpKey {
+    address: Option<Ipv4Addr>,
+    if_index: u32,
+    dns_servers: Vec<Ipv4Addr>,
+    network: PortalNetwork,
+}
 
 pub struct MonitorEngine {
     store: Store,
     wifi: Box<dyn WifiBackend>,
     policy: RecoveryPolicy,
-    http: Option<DirectHttpClient>,
-    #[cfg(test)]
-    test_http: Option<Box<dyn HttpTransport>>,
+    http_provider: Box<dyn HttpTransportProvider>,
+    http: Option<Box<dyn HttpTransport>>,
+    http_key: Option<HttpKey>,
     legacy_checker: LegacyChecker,
     last_state_line: String,
     last_portal_diagnostic: Option<(String, Instant)>,
@@ -272,27 +305,45 @@ impl MonitorEngine {
             anyhow::bail!("检测到尚未导入的旧版状态，请先在两边停写后执行 veyrix migrate-state");
         }
         let policy = RecoveryPolicy::new(&persisted, Instant::now());
-        Ok(Self::with_components(
+        Ok(Self::with_http(
             store,
             wifi,
             policy,
             Box::new(interlock::legacy_service_conflict),
+            Box::new(DirectHttpProvider),
         ))
     }
 
+    #[cfg(test)]
     fn with_components(
         store: Store,
         wifi: Box<dyn WifiBackend>,
         policy: RecoveryPolicy,
         legacy_checker: LegacyChecker,
     ) -> Self {
+        Self::with_http(
+            store,
+            wifi,
+            policy,
+            legacy_checker,
+            Box::new(DirectHttpProvider),
+        )
+    }
+
+    fn with_http(
+        store: Store,
+        wifi: Box<dyn WifiBackend>,
+        policy: RecoveryPolicy,
+        legacy_checker: LegacyChecker,
+        http_provider: Box<dyn HttpTransportProvider>,
+    ) -> Self {
         Self {
             store,
             wifi,
             policy,
+            http_provider,
             http: None,
-            #[cfg(test)]
-            test_http: None,
+            http_key: None,
             legacy_checker,
             last_state_line: String::new(),
             last_portal_diagnostic: None,
@@ -344,6 +395,10 @@ impl MonitorEngine {
                         connectivity: None,
                         portal_state: "未检测".into(),
                         paused_reason: self.policy.paused_reason.clone(),
+                        paused_code: crate::policy::RecoveryPolicy::paused_code_for(
+                            self.policy.paused_reason.as_deref(),
+                        )
+                        .map(str::to_string),
                         submission_pending: self.policy.is_submission_pending(),
                         total_attempts: 0,
                         disconnect_attempts: self.policy.disconnect_attempts,
@@ -372,6 +427,10 @@ impl MonitorEngine {
                         connectivity: self.last_connectivity,
                         portal_state: "未检测".into(),
                         paused_reason: self.policy.paused_reason.clone(),
+                        paused_code: crate::policy::RecoveryPolicy::paused_code_for(
+                            self.policy.paused_reason.as_deref(),
+                        )
+                        .map(str::to_string),
                         submission_pending: self.policy.is_submission_pending(),
                         total_attempts: self.policy.total_attempts,
                         disconnect_attempts: self.policy.disconnect_attempts,
@@ -418,7 +477,8 @@ impl MonitorEngine {
             Err(err) => {
                 self.http = None;
                 self.log_if_changed("ERROR", &format!("读取 Wi-Fi 状态失败：{err:#}"));
-                let effective_config = EffectiveConfigSummary::from_config(&cfg, creds.is_some());
+                let effective_config =
+                    crate::json_out::effective_config_summary(&cfg, creds.is_some());
                 self.publish(
                     StatusSnapshot {
                         updated_at: Utc::now(),
@@ -432,6 +492,10 @@ impl MonitorEngine {
                         connectivity: self.last_connectivity,
                         portal_state: "未检测".into(),
                         paused_reason: self.policy.paused_reason.clone(),
+                        paused_code: crate::policy::RecoveryPolicy::paused_code_for(
+                            self.policy.paused_reason.as_deref(),
+                        )
+                        .map(str::to_string),
                         submission_pending: self.policy.is_submission_pending(),
                         total_attempts: self.policy.total_attempts,
                         disconnect_attempts: self.policy.disconnect_attempts,
@@ -534,6 +598,7 @@ impl MonitorEngine {
             }
         } else {
             self.http = None;
+            self.http_key = None;
         }
 
         if !cfg.enabled || link.state != WifiState::Ready {
@@ -618,9 +683,15 @@ impl MonitorEngine {
         if let Some(secs) = decision.recovered_after_secs {
             self.last_recovery_seconds = Some(secs);
             self.last_recovery_at = Some(Utc::now());
-            self.store.append_log(
+            self.store.append_structured_log(
                 "INFO",
                 &format!("校园网已恢复在线，本次耗时 {secs:.2} 秒。"),
+                LogEventFields {
+                    kind: LogEventKind::Recovery,
+                    duration_seconds: Some(secs),
+                    recovered: true,
+                    ..Default::default()
+                },
             );
         }
 
@@ -653,18 +724,18 @@ impl MonitorEngine {
                 match outcome {
                     Ok(WifiActionResult::Issued) => {
                         detail = format!("已请求连接主校园 Wi-Fi（{}）", cfg.wifi_profile);
-                        self.store.append_log("INFO", &detail);
+                        self.log_wifi_action("INFO", &detail);
                     }
                     Ok(WifiActionResult::Skipped(why)) => {
                         detail = format!("跳过连接：{why}");
                     }
                     Ok(WifiActionResult::Failed(code)) => {
                         detail = format!("请求连接 Wi-Fi 失败（Win32 错误码 {code}）");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                     Err(e) => {
                         detail = format!("请求连接 Wi-Fi 异常：{e}");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                 }
             }
@@ -684,7 +755,7 @@ impl MonitorEngine {
                             "已从 {from_profile} 切回主校园 Wi-Fi（{}）",
                             cfg.wifi_profile
                         );
-                        self.store.append_log("INFO", &detail);
+                        self.log_wifi_action("INFO", &detail);
                     }
                     Ok(WifiActionResult::Skipped(why)) => {
                         detail = format!("跳过切回：{why}");
@@ -692,11 +763,11 @@ impl MonitorEngine {
                     Ok(WifiActionResult::Failed(code)) => {
                         detail =
                             format!("从 {from_profile} 切回主 Wi-Fi 失败（Win32 错误码 {code}）");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                     Err(e) => {
                         detail = format!("从 {from_profile} 切回主 Wi-Fi 异常：{e}");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                 }
             }
@@ -751,8 +822,16 @@ impl MonitorEngine {
                         } else {
                             "INFO"
                         };
-                        self.store
-                            .append_log(level, &format!("门户认证结果：{detail}"));
+                        self.store.append_structured_log(
+                            level,
+                            &format!("门户认证结果：{detail}"),
+                            LogEventFields {
+                                kind: LogEventKind::PortalAuth,
+                                topics: vec![LogTopic::Portal],
+                                fault: level != "INFO",
+                                ..Default::default()
+                            },
+                        );
                         let gateway_elapsed = trace
                             .gateway_elapsed_ms
                             .map_or_else(|| "未探测".into(), |ms| format!("{ms}ms"));
@@ -813,7 +892,15 @@ impl MonitorEngine {
                         self.persist_guard_state();
                     }
                     detail = format!("提交结果未知只读复检：门户状态={}", insp.state.label());
-                    self.store.append_log("INFO", &detail);
+                    self.store.append_structured_log(
+                        "INFO",
+                        &detail,
+                        LogEventFields {
+                            kind: LogEventKind::Diagnostic,
+                            topics: vec![LogTopic::Portal],
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             RecoveryAction::DisconnectWifi => {
@@ -838,18 +925,18 @@ impl MonitorEngine {
                             "已触发主动断线兜底（第 {}/3 次），下轮将重连主 Wi-Fi",
                             self.policy.disconnect_attempts
                         );
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                     Ok(WifiActionResult::Skipped(why)) => {
                         detail = format!("跳过主动断线：{why}");
                     }
                     Ok(WifiActionResult::Failed(code)) => {
                         detail = format!("主动断线失败（Win32 错误码 {code}）");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                     Err(e) => {
                         detail = format!("主动断线异常：{e}");
-                        self.store.append_log("WARN", &detail);
+                        self.log_wifi_action("WARN", &detail);
                     }
                 }
             }
@@ -887,14 +974,37 @@ impl MonitorEngine {
             "正在自愈"
         };
 
-        self.log_if_changed(
-            "INFO",
-            &format!(
-                "状态={state_label} | Wi-Fi={} | {detail}",
-                link.state.label()
+        let state_code = if direct_online {
+            "online"
+        } else if !cfg.enabled {
+            "guard_disabled"
+        } else if self.policy.is_paused() {
+            "paused"
+        } else if self.policy.is_submission_pending() {
+            "submission_pending"
+        } else if portal_state == PortalState::NeedsLogin || blackhole_admitted {
+            "needs_login"
+        } else {
+            match connectivity {
+                ConnectivityKind::DnsFailure => "dns_failure",
+                ConnectivityKind::ConnectivityUnknown => "connectivity_unknown",
+                ConnectivityKind::MixedFailure => "mixed_failure",
+                ConnectivityKind::HttpOrTlsFailure => "http_failure",
+                _ => "recovering",
+            }
+        };
+        self.log_state_if_changed(
+            state_label,
+            &link.state.label(),
+            &detail,
+            connectivity,
+            portal_state,
+            (
+                Some(state_code),
+                matches!(link.state, WifiState::Ready).then_some("connected"),
             ),
         );
-        let effective_config = EffectiveConfigSummary::from_config(&cfg, creds.is_some());
+        let effective_config = crate::json_out::effective_config_summary(&cfg, creds.is_some());
         self.publish(
             StatusSnapshot {
                 updated_at: Utc::now(),
@@ -908,6 +1018,10 @@ impl MonitorEngine {
                 connectivity: Some(connectivity),
                 portal_state: portal_state.label().into(),
                 paused_reason: self.policy.paused_reason.clone(),
+                paused_code: crate::policy::RecoveryPolicy::paused_code_for(
+                    self.policy.paused_reason.as_deref(),
+                )
+                .map(str::to_string),
                 submission_pending: self.policy.is_submission_pending(),
                 total_attempts: self.policy.total_attempts,
                 disconnect_attempts: self.policy.disconnect_attempts,
@@ -952,6 +1066,7 @@ impl MonitorEngine {
             return match self.wifi.disconnect(&cfg.interface_id, &cfg.wifi_profile) {
                 Ok(WifiActionResult::Issued) => {
                     self.http = None;
+                    self.http_key = None;
                     self.emit_history(
                         Event::Step {
                             kind: StepKind::WifiDisconnect,
@@ -1069,46 +1184,9 @@ impl MonitorEngine {
         creds: &portal::Credentials,
         trace: &mut AuthTrace,
     ) -> Option<(LoginOutcome, bool)> {
-        let http: &dyn HttpTransport = {
-            #[cfg(test)]
-            if let Some(mock) = &self.test_http {
-                mock.as_ref()
-            } else if let Some(client) = &self.http {
-                client
-            } else {
-                return None;
-            }
-            #[cfg(not(test))]
-            if let Some(client) = &self.http {
-                client
-            } else {
-                return None;
-            }
-        };
-
-        let policy = &mut self.policy;
-        let legacy_checker = &self.legacy_checker;
-        let mut submitted = false;
-        let outcome = portal::login_with_pre_submit(http, portal_origin, creds, trace, || {
-            // 写前持久化（Write-Ahead）：凭据发出前必须先可靠落盘 submission_pending = true。
-            let pre_state = policy.prepare_pending_submission();
-            if let Err(err) = store.save_guard_state(&pre_state) {
-                let msg = format!("凭据发送前写入守卫状态失败，已安全暂停并中止发包：{err:#}");
-                store.append_log("ERROR", &msg);
-                policy.pause_with_reason(msg.clone());
-                return Err(msg);
-            }
-            policy.commit_pending_submission(Instant::now());
-            if let Some(conflict) = legacy_checker() {
-                let msg = format!("发包前检测到旧版冲突：{conflict}");
-                policy.pause_with_reason(&msg);
-                store.append_log("ERROR", &msg);
-                return Err(msg);
-            }
-            submitted = true;
-            Ok(())
-        });
-        Some((outcome, submitted))
+        let http: &dyn HttpTransport = self.http.as_deref()?;
+        let transaction = LoginTransaction::new(store, &mut self.policy, &self.legacy_checker);
+        Some(transaction.execute(http, portal_origin, creds, trace))
     }
 
     fn emit_history(&mut self, event: Event, at: Instant) {
@@ -1149,7 +1227,16 @@ impl MonitorEngine {
             }
             Err(err) => {
                 let msg = format!("写入守卫状态失败，已安全暂停：{err:#}");
-                self.store.append_log("ERROR", &msg);
+                self.store.append_structured_log(
+                    "ERROR",
+                    &msg,
+                    LogEventFields {
+                        kind: LogEventKind::Pause,
+                        topics: vec![LogTopic::Pause],
+                        fault: true,
+                        ..Default::default()
+                    },
+                );
                 self.policy.pause_with_reason(msg);
                 false
             }
@@ -1191,21 +1278,39 @@ impl MonitorEngine {
         }
         match connectivity {
             ConnectivityKind::DnsFailure => {
-                self.store.append_log(
+                self.store.append_structured_log(
                     "WARN",
                     "DNS 解析故障（无域名 IP 仍可达）：不计入断网判定，不消耗主动断线额度。",
+                    LogEventFields {
+                        kind: LogEventKind::Diagnostic,
+                        topics: vec![LogTopic::Dns],
+                        fault: true,
+                        ..Default::default()
+                    },
                 );
             }
             ConnectivityKind::ConnectivityUnknown => {
-                self.store.append_log(
+                self.store.append_structured_log(
                     "WARN",
                     "DNS 全部失败且无域名 IP 未获响应（连通性未知）：无链路假死独立证据，不消耗主动断线额度。",
+                    LogEventFields {
+                        kind: LogEventKind::Diagnostic,
+                        topics: vec![LogTopic::Dns],
+                        fault: true,
+                        ..Default::default()
+                    },
                 );
             }
             ConnectivityKind::MixedFailure => {
-                self.store.append_log(
+                self.store.append_structured_log(
                     "WARN",
                     "DNS 与传输混合异常：结论不充分，不消耗主动断线额度。",
+                    LogEventFields {
+                        kind: LogEventKind::Diagnostic,
+                        topics: vec![LogTopic::Dns],
+                        fault: true,
+                        ..Default::default()
+                    },
                 );
             }
             ConnectivityKind::Online
@@ -1213,7 +1318,16 @@ impl MonitorEngine {
                     .last_connectivity
                     .is_some_and(ConnectivityKind::is_dns_unresolved) =>
             {
-                self.store.append_log("INFO", "DNS 与外网连通性已恢复。");
+                self.store.append_structured_log(
+                    "INFO",
+                    "DNS 与外网连通性已恢复。",
+                    LogEventFields {
+                        kind: LogEventKind::ConnectivityRecovery,
+                        topics: vec![LogTopic::Dns],
+                        recovered: true,
+                        ..Default::default()
+                    },
+                );
             }
             _ => {}
         }
@@ -1268,67 +1382,128 @@ impl MonitorEngine {
                 connectivity: None,
                 portal_state: "未检测".into(),
                 paused_reason: self.policy.paused_reason.clone(),
+                paused_code: crate::policy::RecoveryPolicy::paused_code_for(
+                    self.policy.paused_reason.as_deref(),
+                )
+                .map(str::to_string),
                 submission_pending: self.policy.is_submission_pending(),
                 total_attempts: self.policy.total_attempts,
                 disconnect_attempts: self.policy.disconnect_attempts,
                 last_recovery_seconds: self.last_recovery_seconds,
                 last_recovery_at: self.last_recovery_at,
                 schema_version: Some(EXPERIMENTAL_SCHEMA_VERSION.into()),
-                effective_config: Some(EffectiveConfigSummary::from_config(cfg, has_creds)),
+                effective_config: Some(crate::json_out::effective_config_summary(cfg, has_creds)),
             },
             Some(cfg),
         );
     }
 
     fn ensure_http_client(&mut self, cfg: &crate::store::Config, link: &WifiLink) {
-        #[cfg(test)]
-        if self.test_http.is_some() {
-            return;
-        }
         let network = PortalNetwork::new(cfg, &link.dns_servers);
-        if self.http.as_ref().is_some_and(|client| {
-            client.matches_link(link)
-                && client
-                    .portal_history
-                    .as_ref()
-                    .is_some_and(|history| history.network.matches(&network))
-        }) {
+        let key = HttpKey {
+            address: link.address,
+            if_index: link.if_index,
+            dns_servers: link.dns_servers.clone(),
+            network: network.clone(),
+        };
+        if self.http.is_some() && self.http_key.as_ref() == Some(&key) {
             return;
         }
-        self.http = DirectHttpClient::from_link(link).ok().map(|mut client| {
-            client.portal_history = Some(self.store.load_portal_addresses(network));
-            client
-        });
-        self.next_portal_address_check = None;
+        let history = self.store.load_portal_addresses(network);
+        // 只在连接成功时绑定 HttpKey；失败保持未绑定，下个 tick 可重试而非粘滞失败键。
+        if let Ok(http) = self.http_provider.connect(link, history) {
+            self.http = Some(http);
+            self.http_key = Some(key);
+            self.next_portal_address_check = None;
+        } else {
+            self.http = None;
+            self.http_key = None;
+        }
     }
 
     fn remember_portal_address(&mut self, inspection: &portal::PortalInspection) {
         let Some(verified) = inspection.verified_address() else {
             return;
         };
-        let Some(history) = self
-            .http
-            .as_mut()
-            .and_then(|client| client.portal_history.as_mut())
-        else {
+        let Some(http) = self.http.as_mut() else {
             return;
         };
         let now = Utc::now();
-        let changed = match verified {
-            VerifiedPortalAddress::Dns(ip) => history.remember(ip, now),
-            VerifiedPortalAddress::History(ip) => history.revalidate(ip, now),
-        };
-        if changed && self.store.save_portal_addresses(history).is_err() {
+        if !http.remember_portal_address(verified, now) {
+            return;
+        }
+        if let Some(history) = self.http.as_ref().and_then(|http| http.portal_history())
+            && self.store.save_portal_addresses(history).is_err()
+        {
             self.store.append_log("WARN", "无法保存已验证门户地址");
         }
     }
 
     fn active_http(&self) -> Option<&dyn HttpTransport> {
-        #[cfg(test)]
-        if let Some(mock) = &self.test_http {
-            return Some(mock.as_ref());
+        self.http.as_deref()
+    }
+
+    fn log_state_if_changed(
+        &mut self,
+        state_label: &str,
+        wifi_label: &str,
+        detail: &str,
+        connectivity: ConnectivityKind,
+        portal_state: PortalState,
+        codes: (Option<&str>, Option<&str>),
+    ) {
+        let (state_code, wifi_code) = codes;
+        let message = format!("状态={state_label} | Wi-Fi={wifi_label} | {detail}");
+        if self.last_state_line == message {
+            return;
         }
-        self.http.as_ref().map(|c| c as &dyn HttpTransport)
+        let mut topics = Vec::new();
+        if matches!(
+            connectivity,
+            ConnectivityKind::DnsFailure
+                | ConnectivityKind::ConnectivityUnknown
+                | ConnectivityKind::MixedFailure
+        ) {
+            topics.push(LogTopic::Dns);
+        }
+        if connectivity == ConnectivityKind::HttpOrTlsFailure {
+            topics.push(LogTopic::Http);
+        }
+        if portal_state == PortalState::NeedsLogin {
+            topics.push(LogTopic::Portal);
+        }
+        if matches!(state_label, "认证已暂停" | "已暂停恢复") {
+            topics.push(LogTopic::Pause);
+        }
+        self.store.append_structured_log(
+            "INFO",
+            &message,
+            LogEventFields {
+                kind: LogEventKind::State,
+                state: Some(state_label.to_string()),
+                state_code: state_code.map(str::to_string),
+                wifi: Some(wifi_label.to_string()),
+                wifi_code: wifi_code.map(str::to_string),
+                detail: Some(detail.to_string()),
+                topics,
+                fault: state_code != Some("online"),
+                ..Default::default()
+            },
+        );
+        self.last_state_line = message;
+    }
+
+    fn log_wifi_action(&self, level: &str, message: &str) {
+        self.store.append_structured_log(
+            level,
+            message,
+            LogEventFields {
+                kind: LogEventKind::WifiAction,
+                topics: vec![LogTopic::Wifi],
+                fault: level != "INFO",
+                ..Default::default()
+            },
+        );
     }
 
     fn log_if_changed(&mut self, level: &str, msg: &str) {
@@ -1361,7 +1536,15 @@ fn log_portal_diagnostic(
             previous != &message || now.saturating_duration_since(*at) >= PORTAL_DIAGNOSTIC_INTERVAL
         })
     {
-        store.append_log("INFO", &format!("{message} {timing}"));
+        store.append_structured_log(
+            "INFO",
+            &format!("{message} {timing}"),
+            LogEventFields {
+                kind: LogEventKind::Diagnostic,
+                topics: vec![LogTopic::Portal],
+                ..Default::default()
+            },
+        );
         *last = Some((message, now));
     }
 }
@@ -1447,6 +1630,72 @@ mod tests {
         }
     }
 
+    /// 多次 connect 返回共享同一内层传输的句柄（HttpKey 变化时不再“一次性消耗”）。
+    struct SharedHttp {
+        inner: std::sync::Arc<Mutex<Box<dyn HttpTransport>>>,
+        cached_history: Option<PortalAddressHistory>,
+    }
+
+    impl HttpTransport for SharedHttp {
+        fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
+            self.inner.lock().unwrap().get(url, timeout)
+        }
+
+        fn get_with_stage(
+            &self,
+            url: &str,
+            timeout: Duration,
+            stage: &mut crate::net::HttpStage,
+        ) -> Result<HttpResponse, TransportError> {
+            self.inner
+                .lock()
+                .unwrap()
+                .get_with_stage(url, timeout, stage)
+        }
+
+        fn portal_history(&self) -> Option<&PortalAddressHistory> {
+            self.cached_history.as_ref()
+        }
+
+        fn remember_portal_address(
+            &mut self,
+            verified: crate::portal::VerifiedPortalAddress,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> bool {
+            let remembered = self
+                .inner
+                .lock()
+                .unwrap()
+                .remember_portal_address(verified, now);
+            if remembered {
+                self.cached_history = self.inner.lock().unwrap().portal_history().cloned();
+            }
+            remembered
+        }
+    }
+
+    struct TestHttpProvider(std::sync::Arc<Mutex<Box<dyn HttpTransport>>>);
+
+    impl TestHttpProvider {
+        fn provider(http: Box<dyn HttpTransport>) -> Box<dyn HttpTransportProvider> {
+            Box::new(Self(std::sync::Arc::new(Mutex::new(http))))
+        }
+    }
+
+    impl HttpTransportProvider for TestHttpProvider {
+        fn connect(
+            &self,
+            _link: &WifiLink,
+            _history: PortalAddressHistory,
+        ) -> Result<Box<dyn HttpTransport>, TransportError> {
+            let cached_history = self.0.lock().unwrap().portal_history().cloned();
+            Ok(Box::new(SharedHttp {
+                inner: std::sync::Arc::clone(&self.0),
+                cached_history,
+            }))
+        }
+    }
+
     #[test]
     fn online_guardian_learns_portal_address_without_submitting_credentials() {
         use crate::net::HttpStage;
@@ -1454,8 +1703,17 @@ mod tests {
         struct OnlineCampus {
             ip: Ipv4Addr,
             status_checks: Arc<AtomicU32>,
+            history: PortalAddressHistory,
         }
         impl HttpTransport for OnlineCampus {
+            fn portal_history(&self) -> Option<&PortalAddressHistory> {
+                Some(&self.history)
+            }
+
+            fn portal_history_mut(&mut self) -> Option<&mut PortalAddressHistory> {
+                Some(&mut self.history)
+            }
+
             fn get(&self, url: &str, _: Duration) -> Result<HttpResponse, TransportError> {
                 assert!(url.contains("robots.txt"));
                 Ok(HttpResponse {
@@ -1494,19 +1752,19 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         let persisted = store.initialize_guard_state().unwrap();
-        let mut engine = MonitorEngine::with_components(
+        let ip = Ipv4Addr::new(192, 168, 7, 221);
+        let checks = Arc::new(AtomicU32::new(0));
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, now),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(OnlineCampus {
+                ip,
+                status_checks: checks.clone(),
+                history: store.load_portal_addresses(PortalNetwork::new(&cfg, &link.dns_servers)),
+            })),
         );
-        engine.ensure_http_client(&cfg, &link);
-        let ip = Ipv4Addr::new(192, 168, 7, 221);
-        let checks = Arc::new(AtomicU32::new(0));
-        engine.test_http = Some(Box::new(OnlineCampus {
-            ip,
-            status_checks: checks.clone(),
-        }));
         engine.tick(now);
         engine.tick(now + TICK_INTERVAL);
         assert_eq!(checks.load(Ordering::SeqCst), 1);
@@ -1570,7 +1828,7 @@ mod tests {
             connect_calls: Arc::new(AtomicU32::new(0)),
             disconnect_calls: Arc::new(AtomicU32::new(0)),
         };
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(
@@ -1578,8 +1836,8 @@ mod tests {
                 Instant::now(),
             ),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(http)),
         );
-        engine.test_http = Some(Box::new(http));
 
         engine.tick(Instant::now());
         assert_eq!(
@@ -1650,7 +1908,7 @@ mod tests {
             connect_calls: Arc::new(AtomicU32::new(0)),
             disconnect_calls: Arc::new(AtomicU32::new(0)),
         };
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(
@@ -1658,8 +1916,8 @@ mod tests {
                 Instant::now(),
             ),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(http)),
         );
-        engine.test_http = Some(Box::new(http));
 
         let t0 = Instant::now();
         engine.tick(t0);
@@ -1712,15 +1970,15 @@ mod tests {
             disconnect_calls: disconnects.clone(),
         };
         let start = Instant::now();
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, start),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(FakeHttp(Box::new(|_| {
+                Err(TransportError::TcpUnreachable("fixture".into()))
+            })))),
         );
-        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
-            Err(TransportError::TcpUnreachable("fixture".into()))
-        }))));
         engine.tick(start);
         engine.tick(start + Duration::from_secs(15));
         let previous = std::fs::OpenOptions::new()
@@ -1833,7 +2091,7 @@ mod tests {
             connect_calls: connect_calls.clone(),
             disconnect_calls: disconnect_calls.clone(),
         };
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(
@@ -1841,14 +2099,14 @@ mod tests {
                 Instant::now(),
             ),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(FakeHttp(Box::new(|_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/plain".into())],
+                    body: b"User-agent: *\nDisallow:\n".to_vec(),
+                })
+            })))),
         );
-        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
-            Ok(HttpResponse {
-                status: 200,
-                headers: vec![("Content-Type".into(), "text/plain".into())],
-                body: b"User-agent: *\nDisallow:\n".to_vec(),
-            })
-        }))));
 
         let (session, consumer) = store.register_reconnect_consumer().unwrap();
         engine.reconnect_session = Some(session);
@@ -1915,7 +2173,7 @@ mod tests {
             connect_calls: connect_calls.clone(),
             disconnect_calls: disconnect_calls.clone(),
         };
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(
@@ -1923,10 +2181,10 @@ mod tests {
                 Instant::now(),
             ),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(FakeHttp(Box::new(|_| {
+                Err(TransportError::TcpUnreachable("offline".into()))
+            })))),
         );
-        engine.test_http = Some(Box::new(FakeHttp(Box::new(|_| {
-            Err(TransportError::TcpUnreachable("offline".into()))
-        }))));
 
         let (session, consumer) = store.register_reconnect_consumer().unwrap();
         engine.reconnect_session = Some(session);
@@ -2024,13 +2282,13 @@ mod tests {
             disconnect_calls: wifi_disconnect_calls.clone(),
         };
         let t0 = Instant::now();
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, t0),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(HistoricalPortalHttp(http))),
         );
-        engine.test_http = Some(Box::new(HistoricalPortalHttp(http)));
 
         engine.tick(t0);
         assert_eq!(
@@ -2146,13 +2404,13 @@ mod tests {
             disconnect_calls: Arc::new(AtomicU32::new(0)),
         };
         let now = Instant::now();
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, now),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(StagedHttp(http))),
         );
-        engine.test_http = Some(Box::new(StagedHttp(http)));
         engine.tick(now);
         phase.store(1, Ordering::SeqCst);
         engine.tick(now + 2 * TICK_INTERVAL);
@@ -2241,13 +2499,13 @@ mod tests {
             disconnect_calls: disconnect_calls.clone(),
         };
         let now = Instant::now();
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, now),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(http)),
         );
-        engine.test_http = Some(Box::new(http));
 
         engine.tick(now);
         engine.tick(now + Duration::from_secs(2));
@@ -2317,13 +2575,13 @@ mod tests {
             disconnect_calls: disconnects.clone(),
         };
         let t0 = Instant::now();
-        let mut engine = MonitorEngine::with_components(
+        let mut engine = MonitorEngine::with_http(
             store.clone(),
             Box::new(wifi),
             RecoveryPolicy::new(&persisted, t0),
             Box::new(|| None),
+            TestHttpProvider::provider(Box::new(http)),
         );
-        engine.test_http = Some(Box::new(http));
 
         // 第 1 轮：TransportUnreachable
         engine.tick(t0);

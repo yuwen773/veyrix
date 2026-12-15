@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use encoding_rs::Encoding;
 use schannel::schannel_cred::{Direction, SchannelCred};
 use schannel::tls_stream::{Builder as TlsBuilder, HandshakeError, TlsStream};
@@ -15,7 +15,7 @@ use url::Url;
 use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};
 use zeroize::Zeroizing;
 
-use crate::portal::PORTAL_HOST;
+use crate::portal::{PORTAL_HOST, VerifiedPortalAddress};
 use crate::store::PortalAddressHistory;
 use crate::wifi::WifiLink;
 
@@ -141,6 +141,28 @@ impl HttpStage {
 
 pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError>;
+
+    fn portal_history(&self) -> Option<&PortalAddressHistory> {
+        None
+    }
+
+    fn portal_history_mut(&mut self) -> Option<&mut PortalAddressHistory> {
+        None
+    }
+
+    fn remember_portal_address(
+        &mut self,
+        verified: VerifiedPortalAddress,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(history) = self.portal_history_mut() else {
+            return false;
+        };
+        match verified {
+            VerifiedPortalAddress::Dns(ip) => history.remember(ip, now),
+            VerifiedPortalAddress::History(ip) => history.revalidate(ip, now),
+        }
+    }
     fn get_with_stage(
         &self,
         url: &str,
@@ -503,12 +525,6 @@ impl DirectHttpClient {
         })
     }
 
-    pub fn matches_link(&self, link: &WifiLink) -> bool {
-        link.address == Some(self.local_ip)
-            && link.if_index == self.if_index
-            && link.dns_servers == self.dns_servers
-    }
-
     fn resolve_host(
         &self,
         resolver: &dyn DnsBackends,
@@ -692,6 +708,14 @@ impl DirectHttpClient {
 impl HttpTransport for DirectHttpClient {
     fn get(&self, url: &str, timeout: Duration) -> Result<HttpResponse, TransportError> {
         self.get_with_stage(url, timeout, &mut HttpStage::Unknown)
+    }
+
+    fn portal_history(&self) -> Option<&PortalAddressHistory> {
+        self.portal_history.as_ref()
+    }
+
+    fn portal_history_mut(&mut self) -> Option<&mut PortalAddressHistory> {
+        self.portal_history.as_mut()
     }
 
     fn get_with_stage(
