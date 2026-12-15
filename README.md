@@ -14,7 +14,7 @@
       <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/yuwen773/veyrix/ci.yml?branch=main&style=flat-square&label=CI&color=4B2E8F" />
     </a>
     <a href="https://github.com/yuwen773/veyrix/releases">
-      <img alt="Release" src="https://img.shields.io/github/v/release/yuwen773/veyrix?include_prereleases&style=flat-square&label=Release&color=6C48C6" />
+      <img alt="Release" src="https://img.shields.io/github/v/release/yuwen773/veyrix?style=flat-square&label=Release&color=6C48C6" />
     </a>
     <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-211B30?style=flat-square" />
     <img alt="Rust" src="https://img.shields.io/badge/Rust-1.100.0-4B2E8F?style=flat-square" />
@@ -27,9 +27,9 @@
     <a href="https://yuwen773.github.io/veyrix/">项目首页</a> ·
     <a href="https://github.com/yuwen773/veyrix/releases">下载发行版</a> ·
     <a href="#快速开始">快速开始</a> ·
-    <a href="#架构与安全模型">架构与安全</a> ·
+    <a href="#架构与安全模型">安全与架构</a> ·
     <a href="#cli-命令参考">CLI 参考</a> ·
-    <a href="#从源码构建">源码构建</a>
+    <a href="#安全签名与隐私">签名与隐私</a>
   </p>
   <br />
 </div>
@@ -61,8 +61,8 @@
   - 认证前写前落盘（WAL），发包结果未知时进入只读复检与受控退避，明确凭据/绑定拒绝立即持久安全暂停，避免账号锁死。
 - **14 日本地恢复历史**
   - 后台服务内置轻量 SQLite 记录最近 14 个自然日的断网恢复轨迹与耗时，通过独立只读命名管道供桌面端渲染趋势图与时间线，零遥测、零外部上报。
-- **插件平台与官方插件市场（本地技术验证阶段）**
-  - 桌面宿主提供签名目录、受控下载、安装事务、受限插件 WebView、通用 IPC 桥和动态插件导航。首个官方插件“流量监控”的源码与构建已迁出宿主，正式公开目录和 Release 尚未发布。
+- **插件平台与官方插件市场**
+  - 桌面宿主内置官方插件信任公钥（`official-v1`，ECDSA P-256），提供 V2 签名目录、受控下载、安装事务、受限插件 WebView、通用 IPC 桥与本地 `.vxp` 拖放/浏览验收安装；官方插件（流量监控、远程开发启动器）维护于独立仓库 `yuwen773/veyrix-plugins`。
 
 ---
 
@@ -232,28 +232,17 @@ cargo clippy -p veyrix-desktop --locked --features trusted-bootstrap --all-targe
   -OutputDirectory dist
 ```
 
-GNU 工具链（`x86_64-pc-windows-gnu` + WinLibs `windres`）同时在 CI 中并行验证，详见 [docs/RELEASE_SPEC.md](docs/RELEASE_SPEC.md)。
+GNU 工具链（`x86_64-pc-windows-gnu` + WinLibs `windres`）同时在 CI 中并行验证，详见 [发行与构建规范](docs/RELEASE_SPEC.md)。
 
 ---
 
-## 文档索引
+## 安全、签名与隐私
 
-| 文档 | 内容说明 |
-| --- | --- |
-| [docs/RELEASE_SPEC.md](docs/RELEASE_SPEC.md) | 统一构建、三轨 CI 门禁、双构建哈希一致性与 GitHub Release 发行规范 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | `v0.1.x` 至 `v1.0` 演进路线图、Non-Goals 与架构红线 |
-| [docs/DESKTOP_PRIVILEGE_DESIGN.md](docs/DESKTOP_PRIVILEGE_DESIGN.md) | 桌面端最小权限边界、`veyrix-bootstrap` 引导与提权通道设计 |
-| [docs/RECOVERY_HISTORY_CONTRACT.md](docs/RECOVERY_HISTORY_CONTRACT.md) | 14 日 SQLite 恢复历史模型与只读命名管道协议契约 |
-| [docs/V0.4_VALIDATION.md](docs/V0.4_VALIDATION.md) | `v0.4.0-rc.1` 验证矩阵、实机联调证据与待验收清单 |
-| [docs/PLUGIN_PLATFORM_V1.md](docs/PLUGIN_PLATFORM_V1.md) | 插件平台当前架构、实施状态与剩余生产门槛 |
-| [docs/PLUGIN_DECOUPLING_PLAN.md](docs/PLUGIN_DECOUPLING_PLAN.md) | 插件与宿主分仓、官方发行位置和执行门禁 |
-| [docs/PLUGIN_MARKET_PROTOCOL.md](docs/PLUGIN_MARKET_PROTOCOL.md) | 签名目录、缓存、下载和停用协议 |
-| [docs/PLUGIN_MIGRATION_RUNBOOK.md](docs/PLUGIN_MIGRATION_RUNBOOK.md) | 旧流量服务和数据库族迁移、验收与回退步骤 |
-| [docs/PLUGIN_RELEASE_RUNBOOK.md](docs/PLUGIN_RELEASE_RUNBOOK.md) | 官方插件候选包、真实验签、Release 和目录发布门禁 |
-| [docs/PLUGIN_RUNTIME_ARCHITECTURE.md](docs/PLUGIN_RUNTIME_ARCHITECTURE.md) | 插件运行时隔离证据和待验收矩阵 |
-| [docs/releases/v0.4.0-rc.3.md](docs/releases/v0.4.0-rc.3.md) | `v0.4.0-rc.3` 候选预发布说明 |
-| [docs/releases/v0.4.0-rc.2.md](docs/releases/v0.4.0-rc.2.md) | `v0.4.0-rc.2` 候选预发布说明 |
-| [docs/BRAND.md](docs/BRAND.md) | Veyrix 品牌视觉规范与色板定义（`assets/brand/`） |
+- **隐私政策**：Veyrix 零遥测、不收集用户数据，校园网凭据仅经 Windows DPAPI 本地加密保存，详见 [PRIVACY.md](PRIVACY.md)。
+- **代码签名与校验**：
+  - 所有官方发行产物均在 GitHub Actions `windows-latest` 上通过双构建确定性校验自动生成，并附统一 `SHA256SUMS.txt`；仓库维护与发布审批人为 `yuwen773`。
+  - 官方插件包与目录由 ECDSA P-256 信任根 `official-v1` 签名验签；Windows 安装器代码签名方案详见 [代码签名指南](docs/CODE_SIGNING.md)。
+- **版本发布记录**：最新正式版变更见 [v0.4.0 发行说明](docs/releases/v0.4.0.md) 与 [GitHub Releases](https://github.com/yuwen773/veyrix/releases)。
 
 ---
 

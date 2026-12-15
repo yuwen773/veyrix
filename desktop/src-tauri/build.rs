@@ -53,6 +53,7 @@ fn main() {
             "open_project_link",
             "plugin_bridge_invoke",
             "plugin_manager_list",
+            "plugin_manager_pick_package",
             "plugin_manager_install_local",
             "plugin_manager_set_enabled",
             "plugin_manager_rollback",

@@ -389,6 +389,89 @@ pub fn plugin_manager_list(
 }
 
 #[tauri::command(async)]
+pub fn plugin_manager_pick_package(webview: Webview) -> Result<Option<String>, String> {
+    require_main(&webview)?;
+    let owner = webview
+        .window()
+        .hwnd()
+        .ok()
+        .map(|handle| handle.0 as isize)
+        .unwrap_or(0);
+    std::thread::spawn(move || pick_vxp_package_dialog(owner))
+        .join()
+        .map_err(|_| "打开文件选择器失败".to_owned())?
+}
+
+fn pick_vxp_package_dialog(owner_hwnd: isize) -> Result<Option<String>, String> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog,
+        IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{PCWSTR, w};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let initialized =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() };
+    let _com = ComGuard(initialized);
+
+    let dialog: IFileOpenDialog = unsafe {
+        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| "无法初始化系统文件选择对话框".to_owned())?
+    };
+
+    unsafe {
+        let mut options = dialog
+            .GetOptions()
+            .map_err(|_| "无法配置系统文件选择对话框".to_owned())?;
+        options |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+        dialog
+            .SetOptions(options)
+            .map_err(|_| "无法配置系统文件选择对话框".to_owned())?;
+        let _ = dialog.SetTitle(w!("选择 Veyrix 插件包 (.vxp)"));
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: w!("Veyrix 插件包 (*.vxp)"),
+            pszSpec: w!("*.vxp"),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetFileTypeIndex(1);
+        let _ = dialog.SetDefaultExtension(w!("vxp"));
+
+        let owner = HWND(owner_hwnd as *mut core::ffi::c_void);
+        match dialog.Show(Some(owner)) {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(_) => return Err("无法打开文件选择对话框".to_owned()),
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|_| "无法读取所选插件包".to_owned())?;
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|_| "无法读取所选文件路径".to_owned())?;
+        let path = PCWSTR::from_raw(raw_path.0)
+            .to_string()
+            .map_err(|_| "所选文件路径包含无效字符".to_owned());
+        CoTaskMemFree(Some(raw_path.0.cast()));
+        path.map(Some)
+    }
+}
+
+#[tauri::command(async)]
 pub fn plugin_manager_install_local(
     webview: Webview,
     state: State<'_, PluginRuntimeState>,
@@ -1942,6 +2025,9 @@ fn load_trust_keys() -> Vec<OwnedTrustKey> {
     vec![OwnedTrustKey { id, coordinates }]
 }
 
+const OFFICIAL_TRUST_KEY_ID: &str = "official-v1";
+const OFFICIAL_TRUST_KEY_COORDINATES: &str = "82c7e14122022def35b0fde2a13e90e9f9c5a66fc266ef539c506250da8429b1260ea8599e7c99450b7ecfa7adbf1d694843022ac0ce0f229ec3300df6a2d1f9";
+
 #[allow(clippy::option_zip_none)]
 fn configured_trust_key() -> Option<(String, String)> {
     #[cfg(debug_assertions)]
@@ -1953,9 +2039,15 @@ fn configured_trust_key() -> Option<(String, String)> {
             return Some((id, coordinates));
         }
     }
-    option_env!("VEYRIX_PLUGIN_TRUST_KEY_ID")
+    if let Some((id, coordinates)) = option_env!("VEYRIX_PLUGIN_TRUST_KEY_ID")
         .zip(option_env!("VEYRIX_PLUGIN_TRUST_KEY_COORDINATES"))
-        .map(|(id, coordinates)| (id.to_owned(), coordinates.to_owned()))
+    {
+        return Some((id.to_owned(), coordinates.to_owned()));
+    }
+    Some((
+        OFFICIAL_TRUST_KEY_ID.to_owned(),
+        OFFICIAL_TRUST_KEY_COORDINATES.to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -2703,5 +2795,13 @@ mod tests {
         assert!(call("remotedev.snapshot", json!({})).is_err());
         manager.uninstall(id, true).unwrap();
         assert!(manager.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn builtin_official_trust_key_decodes_valid_p256_coordinates() {
+        let keys = load_trust_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].id, OFFICIAL_TRUST_KEY_ID);
+        assert_eq!(keys[0].coordinates.len(), 64);
     }
 }

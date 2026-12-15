@@ -111,8 +111,14 @@ jobs:
       - name: Package artifacts and generate download checksums
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          VEYRIX_PLUGIN_TRUST_KEY_ID: ${{ vars.VEYRIX_PLUGIN_TRUST_KEY_ID }}
+          VEYRIX_PLUGIN_TRUST_KEY_COORDINATES: ${{ vars.VEYRIX_PLUGIN_TRUST_KEY_COORDINATES }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:VEYRIX_PLUGIN_TRUST_KEY_ID -or -not $env:VEYRIX_PLUGIN_TRUST_KEY_COORDINATES) {
+            Remove-Item Env:VEYRIX_PLUGIN_TRUST_KEY_ID -ErrorAction SilentlyContinue
+            Remove-Item Env:VEYRIX_PLUGIN_TRUST_KEY_COORDINATES -ErrorAction SilentlyContinue
+          }
           $exeSrc = (Resolve-Path "target/rel-msvc-a/x86_64-pc-windows-msvc/release/veyrix.exe").Path
           $dist = Join-Path $env:RUNNER_TEMP "veyrix-release-$env:GITHUB_RUN_ATTEMPT"
           $stageDir = Join-Path $dist "stage"

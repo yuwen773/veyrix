@@ -27,6 +27,7 @@
     "allow-check-desktop-update",
     "allow-open-project-link",
     "allow-plugin-manager-list",
+    "allow-plugin-manager-pick-package",
     "allow-plugin-manager-install-local",
     "allow-plugin-manager-set-enabled",
     "allow-plugin-manager-rollback",

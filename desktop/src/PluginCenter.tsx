@@ -1,17 +1,23 @@
 import { useEffect, useState } from 'react'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertTriangle,
   Box,
   CheckCircle2,
   CloudDownload,
   Clock,
+  FileArchive,
   FolderArchive,
+  FolderOpen,
+  Gauge,
   LoaderCircle,
   Pause,
   Play,
   RefreshCw,
   ShieldCheck,
-  Trash2,
+  Terminal,
+  Upload,
+  X,
 } from 'lucide-react'
 import {
   api,
@@ -21,7 +27,7 @@ import {
   type PluginPermission,
   type PluginSnapshot,
 } from './api'
-import { Button, Input, Surface } from './ui/primitives'
+import { Button, Surface } from './ui/primitives'
 import './plugin-market.css'
 
 const permissionText: Record<PluginPermission, string> = {
@@ -93,6 +99,17 @@ function formatBytes(bytes: number) {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`
 }
 
+function fileBasename(path: string) {
+  const parts = path.split(/[\\/]/)
+  return parts[parts.length - 1] || path
+}
+
+function pluginSymbol(pluginId: string, fallback: 'local' | 'market') {
+  if (pluginId === 'official.traffic-monitor') return <Gauge size={20} />
+  if (pluginId === 'official.remote-dev-launcher') return <Terminal size={20} />
+  return fallback === 'market' ? <CloudDownload size={20} /> : <Box size={20} />
+}
+
 function MarketPackageCard({
   item,
   installed,
@@ -113,7 +130,7 @@ function MarketPackageCard({
   return (
     <Surface className="content-card market-plugin market-remote" variant="clear">
       <div className="plugin-mark" data-tone={installed?.enabled ? 'live' : 'market'} aria-hidden="true">
-        <CloudDownload size={22} />
+        {pluginSymbol(item.pluginId, 'market')}
       </div>
       <div className="market-plugin-copy">
         <div className="plugin-title">
@@ -177,7 +194,7 @@ function PluginCard({
   return (
     <Surface className="content-card market-plugin market-local" variant="clear">
       <div className="plugin-mark" data-tone={plugin.enabled ? 'live' : 'idle'} aria-hidden="true">
-        <Box size={22} />
+        {pluginSymbol(plugin.id, 'local')}
       </div>
       <div className="market-plugin-copy">
         <div className="plugin-title">
@@ -275,6 +292,9 @@ export default function PluginCenter({
   openPlugin: (pluginId: string) => void
 }) {
   const [packagePath, setPackagePath] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
+  const [picking, setPicking] = useState(false)
   const [enableAfterInstall, setEnableAfterInstall] = useState(true)
   const [busyId, setBusyId] = useState('')
   const [installing, setInstalling] = useState(false)
@@ -285,7 +305,69 @@ export default function PluginCenter({
   useEffect(() => {
     setError('')
     setNotice('')
+    setDragActive(false)
   }, [view])
+
+  useEffect(() => {
+    if (view !== 'market') return
+    let active = true
+    let stop: (() => void) | undefined
+    void getCurrentWebview()
+      .onDragDropEvent(event => {
+        if (!active) return
+        const payload = event.payload
+        if (payload.type === 'enter') {
+          setDragActive(true)
+          if (payload.paths.some(path => path.toLowerCase().endsWith('.vxp'))) {
+            setAdvancedOpen(true)
+          }
+        } else if (payload.type === 'over') {
+          setDragActive(true)
+        } else if (payload.type === 'leave') {
+          setDragActive(false)
+        } else if (payload.type === 'drop') {
+          setDragActive(false)
+          const match = payload.paths.find(path => path.toLowerCase().endsWith('.vxp'))
+          if (match) {
+            setAdvancedOpen(true)
+            setPackagePath(match)
+            setError('')
+          } else if (payload.paths.length > 0) {
+            setAdvancedOpen(true)
+            setError('仅支持导入 .vxp 插件包文件。')
+          }
+        }
+      })
+      .then(unlisten => {
+        if (active) stop = unlisten
+        else unlisten()
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+      stop?.()
+    }
+  }, [view])
+
+  async function pickPackage() {
+    if (picking || installing) return
+    setPicking(true)
+    setError('')
+    try {
+      const selected = await api.pickPluginPackage()
+      if (selected) {
+        if (!selected.toLowerCase().endsWith('.vxp')) {
+          setError('仅支持导入 .vxp 插件包文件。')
+        } else {
+          setPackagePath(selected)
+        }
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setPicking(false)
+    }
+  }
 
   async function mutate(id: string, operation: () => Promise<PluginSnapshot>, success: string) {
     if (busyId) return
@@ -340,16 +422,31 @@ export default function PluginCenter({
   const installedById = new Map(plugins.map(plugin => [plugin.id, plugin]))
 
   if (view === 'market') {
+    const hasPackages = Boolean(marketSnapshot?.packages.length)
+    const visibleMarketErrors = (marketSnapshot?.errors ?? []).filter(
+      value => hasPackages || !value.includes('plugin_catalog_cache_empty'),
+    )
+    const showTopMarketError =
+      Boolean(marketError) &&
+      snapshot?.trustConfigured !== false &&
+      (hasPackages || !marketError.includes('plugin_catalog_cache_empty'))
     return (
       <div className="market-layout" aria-busy={loading || marketLoading || installing || Boolean(installingMarketId)}>
         <Surface className="content-card market-toolbar" variant="clear">
-          <div>
+          <div className="market-toolbar-copy">
             <h2>官方插件市场</h2>
-            <p className="market-meta">
-              {marketSnapshot
-                ? `${freshnessText[marketSnapshot.freshness]} · 序号 ${marketSnapshot.sequence || '—'}`
-                : '正在读取签名目录'}
-            </p>
+            <div className="market-toolbar-meta">
+              <span><Clock size={13} aria-hidden="true" /> {marketSnapshot ? freshnessText[marketSnapshot.freshness] : '正在读取签名目录'}</span>
+              {marketSnapshot && (
+                <>
+                  <span>通道 {marketSnapshot.channel}</span>
+                  <span>目录序号 {marketSnapshot.sequence || '—'}</span>
+                  {marketSnapshot.expiresAtUnixMs > 0 && (
+                    <span>有效期至 {new Date(marketSnapshot.expiresAtUnixMs).toLocaleString('zh-CN')}</span>
+                  )}
+                </>
+              )}
+            </div>
           </div>
           <Button
             size="sm"
@@ -367,22 +464,12 @@ export default function PluginCenter({
             <AlertTriangle size={15} /> 当前构建没有配置官方插件信任公钥，因此只能查看已安装插件，不能安装新包。
           </div>
         )}
-        {marketSnapshot && (
-          <div className="market-catalog-status">
-            <span><Clock size={14} /> {freshnessText[marketSnapshot.freshness]}</span>
-            <span>通道 {marketSnapshot.channel}</span>
-            <span>目录序号 {marketSnapshot.sequence || '—'}</span>
-            {marketSnapshot.expiresAtUnixMs > 0 && (
-              <span>有效期至 {new Date(marketSnapshot.expiresAtUnixMs).toLocaleString('zh-CN')}</span>
-            )}
-          </div>
-        )}
-        {marketError && snapshot?.trustConfigured !== false && (
+        {showTopMarketError && (
           <div className="notice warning" role="alert">
             {marketMessage(marketError)}
           </div>
         )}
-        {marketSnapshot?.errors.map(value => (
+        {visibleMarketErrors.map(value => (
           <div className="notice warning" role="alert" key={value}>
             {marketMessage(value)}
           </div>
@@ -437,29 +524,77 @@ export default function PluginCenter({
             })
           ) : (
             <Surface className="content-card market-empty" variant="clear">
-              当前没有可展示的官方插件。检查网络或稍后重试。
+              {snapshot?.trustConfigured === false
+                ? '当前构建未配置官方插件信任公钥，无法拉取远端目录。'
+                : '尚未获取官方插件目录。点击右上角「检查更新」拉取签名目录，或展开下方高级发行验证导入本地包。'}
             </Surface>
           )}
         </section>
 
-        <details className="market-advanced">
+        <details
+          className="market-advanced"
+          open={advancedOpen}
+          onToggle={event => setAdvancedOpen(event.currentTarget.open)}
+        >
           <summary><FolderArchive size={16} /> 高级发行验证</summary>
-          <Surface className="content-card" variant="clear">
-            <header className="card-head">
+          <Surface className="content-card market-local-install" variant="clear">
+            <header className="market-card-head">
               <div>
-                <h2>从本地 `.vxp` 安装</h2>
-                <p>用于官方发行流水线验收，不代替正常市场安装。</p>
+                <h2>从本地 .vxp 安装</h2>
+                <p className="market-meta">用于官方发行流水线验收，不代替正常市场安装。</p>
               </div>
-              <ShieldCheck size={22} />
+              <span className="market-head-badge" aria-hidden="true">
+                <ShieldCheck size={18} />
+              </span>
             </header>
-            <div className="plugin-install-row">
-              <Input
-                aria-label="本地插件包路径"
-                placeholder="选择或输入以 .vxp 结尾的完整路径"
-                value={packagePath}
-                onValueChange={setPackagePath}
-                trailing=".vxp"
-              />
+
+            {packagePath ? (
+              <div className={`vxp-dropzone is-selected${dragActive ? ' is-dragging' : ''}`}>
+                <div className="vxp-selected-file">
+                  <span className="vxp-file-icon" aria-hidden="true">
+                    <FileArchive size={20} />
+                  </span>
+                  <div className="vxp-file-meta">
+                    <strong title={packagePath}>{fileBasename(packagePath)}</strong>
+                    <span title={packagePath}>{packagePath}</span>
+                  </div>
+                  <div className="vxp-file-actions">
+                    <Button
+                      size="sm"
+                      disabled={picking || installing}
+                      icon={<FolderOpen size={14} />}
+                      onClick={() => void pickPackage()}
+                    >
+                      更换
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={installing}
+                      icon={<X size={14} />}
+                      aria-label="清除已选插件包"
+                      onClick={() => setPackagePath('')}
+                    >
+                      清除
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={`vxp-dropzone${dragActive ? ' is-dragging' : ''}`}
+                disabled={picking || installing}
+                onClick={() => void pickPackage()}
+              >
+                <span className="vxp-drop-icon" aria-hidden="true">
+                  {picking ? <LoaderCircle className="spin-icon" size={20} /> : <Upload size={20} />}
+                </span>
+                <strong>{dragActive ? '松开鼠标以导入 .vxp 插件包' : '拖拽 .vxp 插件包到此处，或点击浏览文件'}</strong>
+                <span>将通过官方签名校验，仅接受 .vxp 插件包</span>
+              </button>
+            )}
+
+            <div className="plugin-install-footer">
               <label className="plugin-check">
                 <input
                   type="checkbox"
@@ -523,7 +658,7 @@ export default function PluginCenter({
   return (
     <div className="market-layout" aria-busy={loading || Boolean(busyId)}>
       <Surface className="content-card market-toolbar" variant="clear">
-        <div>
+        <div className="market-toolbar-copy">
           <h2>本机插件</h2>
           <p className="market-meta">插件页面会嵌入当前主窗口，随安装出现，随卸载移除。</p>
         </div>

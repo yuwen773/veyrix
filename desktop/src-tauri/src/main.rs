@@ -285,6 +285,7 @@ fn run() -> tauri::Result<()> {
             ping,
             plugin_bridge::plugin_bridge_invoke,
             plugin_manager::plugin_manager_list,
+            plugin_manager::plugin_manager_pick_package,
             plugin_manager::plugin_manager_install_local,
             plugin_manager::plugin_manager_set_enabled,
             plugin_manager::plugin_manager_rollback,

@@ -301,6 +301,7 @@ pub fn open(
             .map_err(|_| PluginWebviewError::InvalidIdentity)?,
         ),
     )
+    .background_color(tauri::window::Color(248, 245, 242, 255))
     .data_directory(data_directory)
     .initialization_script(&initialization_script)
     .on_navigation(move |url| is_plugin_navigation(url, &expected_path))

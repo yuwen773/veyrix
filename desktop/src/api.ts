@@ -92,6 +92,7 @@ export const api = {
     invoke<PluginMarketSnapshot>('plugin_market_refresh', { force }),
   installMarketPlugin: (pluginId: string, version: string, enable: boolean) =>
     invoke<PluginSnapshot>('plugin_market_install', { pluginId, version, enable }),
+  pickPluginPackage: () => invoke<string | null>('plugin_manager_pick_package'),
   installPlugin: (packagePath: string, enable: boolean) =>
     invoke<PluginSnapshot>('plugin_manager_install_local', { packagePath, enable }),
   setPluginEnabled: (pluginId: string, enabled: boolean) =>

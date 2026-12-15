@@ -378,13 +378,6 @@ function App() {
   }, [navigate, page, pluginSnapshot])
 
   const pluginPage = page === 'market' || page === 'installed' || Boolean(pluginPageId(page))
-  const pluginNavigation = (pluginSnapshot?.plugins ?? [])
-    .filter(plugin => plugin.enabled)
-    .flatMap(plugin => plugin.contributions.map(contribution => ({
-      key: `${plugin.id}:${contribution.id}`,
-      pluginId: plugin.id,
-      label: contribution.label,
-    })))
   const setup = configure && !pluginPage
   const signal = statusState(status, Date.now(), coreError)
   const snapshot = status?.snapshot ?? null
@@ -392,8 +385,7 @@ function App() {
   const showAttention = attention && signal.key === 'paused' && !setup && page !== 'overview'
   const activeNav = setup ? null : page
   const navPill = useActivePill(pluginPage ? (pluginsOpen ? null : 'plugins') : activeNav)
-  // 插件页暂与诊断页共用同一层光学焦散，等各自视觉定稿再拆。
-  const ambientKey = setup ? 'wizard' : pluginPage ? 'diagnose' : page
+  const ambientKey = setup ? 'wizard' : (page === 'market' || page === 'installed') ? 'market' : pluginPage ? 'diagnose' : page
 
   // 切页立即回到顶部：沿用上页的滚动位置只会让人落在半截内容上。
   useLayoutEffect(() => {
@@ -505,6 +497,7 @@ function App() {
           operate={operate}
           busy={busy}
           credentialRequest={credentialRequest}
+          refreshProfiles={() => { void loadProfiles() }}
           configure={() => { void loadProfiles(); setConfigure(true) }}
         />
         <About update={update} openLink={openProjectLink} />
@@ -553,24 +546,15 @@ function App() {
                         </SidebarMenuSubButton>
                       </SidebarMenuSubItem>
                       <SidebarMenuSubItem>
-                        <SidebarMenuSubButton data-nav-key="installed" isActive={activeNav === 'installed'}
-                          onClick={() => navigate('installed')}>
+                        <SidebarMenuSubButton
+                          data-nav-key="installed"
+                          isActive={activeNav === 'installed' || Boolean(pluginPageId(page))}
+                          onClick={() => navigate('installed')}
+                        >
                           <PackageCheck size={14} aria-hidden="true" />
                           <span>已安装</span>
                         </SidebarMenuSubButton>
                       </SidebarMenuSubItem>
-                      {pluginNavigation.map(item => {
-                        const target: Page = `plugin:${item.pluginId}`
-                        return (
-                          <SidebarMenuSubItem key={item.key}>
-                            <SidebarMenuSubButton data-nav-key={target} isActive={activeNav === target}
-                              onClick={() => navigate(target)}>
-                              <Activity size={14} aria-hidden="true" />
-                              <span>{item.label}</span>
-                            </SidebarMenuSubButton>
-                          </SidebarMenuSubItem>
-                        )
-                      })}
                     </SidebarMenuSub>
                   </SidebarMenuItem>
                 ) : (
@@ -662,8 +646,8 @@ function App() {
                 />
               )}
               <StatusBanner message={notice?.message ?? ''} tone={notice?.tone} onDismiss={() => setNotice(null)} />
-              <div className={`page-stage stage-${page}`}>
-                <AmbientLayers current={page} previous={prevAmbient} />
+              <div className={`page-stage stage-${ambientKey}`}>
+                <AmbientLayers current={ambientKey} previous={prevAmbient} />
                 {([...STATIC_PAGES, ...(pluginPageId(page) ? [page] : [])] as Page[]).map(p => {
                   if (!visited.has(p)) return null
                   const state = p === page ? 'enter' : p === leaving?.page ? 'exit' : 'hidden'
@@ -1382,16 +1366,23 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
   )
 }
 
-function Settings({ status, profiles, busy, operate, credentialRequest, configure }: {
+function Settings({ status, profiles, busy, operate, credentialRequest, refreshProfiles, configure }: {
   status: GuardStatus | null; profiles: WifiProfile[]; busy: boolean; operate: (change: GuardChange) => Promise<string>
-  credentialRequest: number; configure: () => void
+  credentialRequest: number; refreshProfiles: () => void; configure: () => void
 }) {
   const serviceState = status?.service_state
   const available = serviceState === 'Running' && status?.snapshot != null
   return (
     <>
       {available ? (
-        <NetworkSettings status={status} profiles={profiles} busy={busy} operate={operate} credentialRequest={credentialRequest} />
+        <NetworkSettings
+          status={status}
+          profiles={profiles}
+          busy={busy}
+          operate={operate}
+          credentialRequest={credentialRequest}
+          refreshProfiles={refreshProfiles}
+        />
       ) : (
         <Surface className="content-card settings-card">
           <h2>校园网络与恢复策略</h2>
@@ -1408,19 +1399,79 @@ function Settings({ status, profiles, busy, operate, credentialRequest, configur
   )
 }
 
-function NetworkSettings({ status, profiles, busy, operate, credentialRequest }: {
+const HOTSPOTS_STORAGE_KEY = 'veyrix-ignored-hotspots'
+
+function loadRememberedHotspots(): string[] {
+  try {
+    const raw = localStorage.getItem(HOTSPOTS_STORAGE_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  } catch {
+    return []
+  }
+}
+
+function NetworkSettings({ status, profiles, busy, operate, credentialRequest, refreshProfiles }: {
   status: GuardStatus | null; profiles: WifiProfile[]; busy: boolean; operate: (change: GuardChange) => Promise<string>
-  credentialRequest: number
+  credentialRequest: number; refreshProfiles: () => void
 }) {
   const snapshot = status?.snapshot
   const effective = snapshot?.effective_config
   const wifiChoiceId = useId()
   const [form, setForm] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [manualHotspotOpen, setManualHotspotOpen] = useState(false)
+  const [hotspotFilter, setHotspotFilter] = useState('')
   const [editHotspot, setEditHotspot] = useState('')
-  const [recentHotspots, setRecentHotspots] = useState<string[]>([])
+  const [recentHotspots, setRecentHotspots] = useState<string[]>(loadRememberedHotspots)
   const pass = useRef<HTMLInputElement>(null)
   const account = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (effective && effective.ignore_profiles_count === 0 && recentHotspots.length > 0) {
+      setRecentHotspots([])
+      try { localStorage.removeItem(HOTSPOTS_STORAGE_KEY) } catch { /* ignore */ }
+    }
+  }, [effective, recentHotspots.length])
+
+  const rememberedSet = useMemo(
+    () => new Set(recentHotspots.map(name => name.toLowerCase())),
+    [recentHotspots],
+  )
+
+  const candidateProfiles = useMemo(() => {
+    const currentCampus = snapshot?.wifi_profile?.trim().toLowerCase() ?? ''
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const profile of profiles) {
+      const name = profile.name.trim()
+      const lower = name.toLowerCase()
+      if (!name || lower === currentCampus || seen.has(lower)) continue
+      seen.add(lower)
+      list.push(name)
+    }
+    for (const name of recentHotspots) {
+      const lower = name.toLowerCase()
+      if (!seen.has(lower) && lower !== currentCampus) {
+        seen.add(lower)
+        list.push(name)
+      }
+    }
+    list.sort((a, b) => {
+      const aSel = rememberedSet.has(a.toLowerCase()) ? 0 : 1
+      const bSel = rememberedSet.has(b.toLowerCase()) ? 0 : 1
+      return aSel - bSel || a.localeCompare(b, 'zh-CN')
+    })
+    return list
+  }, [profiles, recentHotspots, rememberedSet, snapshot?.wifi_profile])
+
+  const filteredCandidates = useMemo(() => {
+    const q = hotspotFilter.trim().toLowerCase()
+    if (!q) return candidateProfiles
+    return candidateProfiles.filter(name => name.toLowerCase().includes(q))
+  }, [candidateProfiles, hotspotFilter])
 
   function openForm() {
     setForm(true)
@@ -1456,7 +1507,9 @@ function NetworkSettings({ status, profiles, busy, operate, credentialRequest }:
       setEditHotspot('')
       setRecentHotspots(values => {
         const next = values.filter(value => value.toLowerCase() !== name.toLowerCase())
-        return add ? [...next, name] : next
+        const updated = add ? [...next, name] : next
+        try { localStorage.setItem(HOTSPOTS_STORAGE_KEY, JSON.stringify(updated)) } catch { /* ignore */ }
+        return updated
       })
     }
   }
@@ -1540,28 +1593,70 @@ function NetworkSettings({ status, profiles, busy, operate, credentialRequest }:
           <span>
             <strong>礼让热点</strong>
             <small className="tabular">
-              {effective ? <>已配置 <span key={effective.ignore_profiles_count} className="status-swap">{effective.ignore_profiles_count}</span> 个热点，连接这些热点时不会自动拉回校园网。</> : '等待后台服务发布恢复策略。'}
+              {effective ? <>已配置 <span key={effective.ignore_profiles_count} className="status-swap">{effective.ignore_profiles_count}</span> 个热点，点击下方已连接过的 Wi-Fi 即可快速添加或移除。</> : '等待后台服务发布恢复策略。'}
             </small>
           </span>
+          <Button size="sm" icon={<RefreshCw size={13} />} disabled={busy} onClick={refreshProfiles}>
+            刷新列表
+          </Button>
         </div>
-        <div className="hotspot-edit">
-          <label className="field">
-            <span>热点名称</span>
-            <Input value={editHotspot} maxLength={256} placeholder="输入手机热点或常用 Wi-Fi 名称" onValueChange={setEditHotspot} />
-          </label>
-          <Button size="sm" disabled={busy || !effective || !editHotspot.trim()} onClick={() => { void changeHotspot(editHotspot, true) }}>添加</Button>
-          <Button size="sm" disabled={busy || !effective || !editHotspot.trim()} onClick={() => { void changeHotspot(editHotspot, false) }}>移除</Button>
-        </div>
-        {recentHotspots.length > 0 && (
-          <div className="hotspot-chips" aria-label="本次会话添加的热点">
-            {recentHotspots.map(name => (
-              <Button size="sm" key={name} className="chip-enter" disabled={busy} aria-label={`移除礼让热点 ${name}`}
-                onClick={() => { void changeHotspot(name, false) }}>
-                {name} ×
-              </Button>
-            ))}
+        {candidateProfiles.length > 0 ? (
+          <div className="hotspot-picker">
+            {candidateProfiles.length > 8 && (
+              <Input
+                value={hotspotFilter}
+                maxLength={128}
+                placeholder={`筛选已保存的 ${candidateProfiles.length} 个 Wi-Fi…`}
+                onValueChange={setHotspotFilter}
+              />
+            )}
+            <div className="hotspot-chips" aria-label="本机已连接过的 Wi-Fi">
+              {filteredCandidates.length > 0 ? filteredCandidates.map(name => {
+                const selected = rememberedSet.has(name.toLowerCase())
+                return (
+                  <Button
+                    size="sm"
+                    key={name}
+                    variant={selected ? 'filled' : undefined}
+                    className={`hotspot-pill${selected ? ' is-selected' : ''}`}
+                    disabled={busy || !effective}
+                    icon={selected ? <Check size={13} /> : <Wifi size={13} />}
+                    aria-pressed={selected}
+                    aria-label={selected ? `移除礼让热点 ${name}` : `将 ${name} 设为礼让热点`}
+                    onClick={() => { void changeHotspot(name, !selected) }}
+                  >
+                    {name}
+                  </Button>
+                )
+              }) : (
+                <span className="hotspot-empty">没有匹配「{hotspotFilter}」的已保存 Wi-Fi。</span>
+              )}
+            </div>
           </div>
+        ) : (
+          <p className="hotspot-empty">暂未检测到其他已保存的 Wi-Fi，可点击「刷新列表」或手动输入热点名称。</p>
         )}
+        <div className="hotspot-manual">
+          <button
+            type="button"
+            className="log-disclosure-btn compact"
+            aria-expanded={manualHotspotOpen}
+            onClick={() => setManualHotspotOpen(v => !v)}
+          >
+            <ChevronDown size={14} className="disclosure-chevron" data-open={manualHotspotOpen ? 'true' : 'false'} aria-hidden="true" />
+            <span>手动输入其他热点名称</span>
+          </button>
+          <SmoothCollapse open={manualHotspotOpen}>
+            <div className="hotspot-edit">
+              <label className="field">
+                <span>热点名称</span>
+                <Input value={editHotspot} maxLength={256} placeholder="输入尚未连过的手机热点或 Wi-Fi 名称" onValueChange={setEditHotspot} />
+              </label>
+              <Button size="sm" disabled={busy || !effective || !editHotspot.trim()} onClick={() => { void changeHotspot(editHotspot, true) }}>添加</Button>
+              <Button size="sm" disabled={busy || !effective || !editHotspot.trim()} onClick={() => { void changeHotspot(editHotspot, false) }}>移除</Button>
+            </div>
+          </SmoothCollapse>
+        </div>
         <div className="advanced-disclosure" data-open={advancedOpen ? 'true' : 'false'}>
           <button type="button" className="log-disclosure-btn compact" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen(v => !v)}>
             <ChevronDown size={15} className="disclosure-chevron" data-open={advancedOpen ? 'true' : 'false'} aria-hidden="true" />

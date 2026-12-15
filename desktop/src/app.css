@@ -405,6 +405,23 @@
   }
 
   /* Settings: serene iris + warm pearl optical caustic for form legibility */
+  .ambient-market {
+    background:
+      radial-gradient(ellipse 76% 60% at 88% 12%, light-dark(#dac4f6, #53366c), light-dark(#f4eafa, #2f2440) 48%, var(--bg) 84%),
+      radial-gradient(ellipse 58% 50% at 14% 80%, light-dark(#f8e4da, #3c284f), transparent 72%);
+  }
+  .ambient-market .ambient-light {
+    background: linear-gradient(
+      132deg,
+      transparent 24%,
+      light-dark(#ffffffb8, #ebcff31e) 39%,
+      transparent 39.8%,
+      light-dark(#a47ed846, #b785eb40) 53%,
+      light-dark(#f6dfd48c, #d49cb82b) 70%,
+      transparent 86%
+    );
+  }
+
   .ambient-settings {
     background:
       radial-gradient(ellipse 74% 52% at 90% 10%, light-dark(#dfd0f6, #4d3468), transparent 66%),
@@ -445,6 +462,12 @@
     border-color: light-dark(rgb(255 255 255 / 0.76), rgb(214 184 246 / 0.28));
     border-radius: 20px;
     background-color: var(--lg-glass);
+  }
+
+  .page-flow .lg-glass:is(.market-toolbar, .market-plugin, .market-empty) {
+    --lg-glass-clear: light-dark(rgb(255 252 250 / 0.48), rgb(38 25 53 / 0.68));
+    --lg-glass-bend: 4.0;
+    --lg-rim-shine: 0.78;
   }
 
   /* Hero clear glass (preserved & calibrated) */
@@ -968,9 +991,12 @@
   .about-actions { flex-wrap: wrap }
   .about-links { justify-content: flex-start; padding-bottom: 0 }
   .check-line { display: flex; align-items: center; gap: 6px; margin: 8px 0 10px; font-size: 12.5px }
-  .hotspot-edit { display: flex; align-items: end; gap: 7px; margin-bottom: 8px }
+  .hotspot-picker { display: grid; gap: 10px; margin: 6px 0 8px }
+  .hotspot-edit { display: flex; align-items: end; gap: 7px; padding: 6px 0 8px }
   .hotspot-edit .field { flex: 1; margin: 0; min-width: 140px }
-  .hotspot-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px }
+  .hotspot-chips { display: flex; flex-wrap: wrap; gap: 7px; max-height: 148px; overflow-y: auto; padding: 2px 0 }
+  .hotspot-empty { color: var(--muted); font-size: 12px; margin: 4px 0 6px }
+  .hotspot-manual { margin-bottom: 4px }
   .password-form { padding: 8px 0 4px }
   .advanced-disclosure { margin-top: 4px; border-top: 1px solid var(--stroke-soft); padding-top: 4px }
 
