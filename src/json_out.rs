@@ -1,32 +1,15 @@
 use std::fmt;
 use std::io;
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::interlock::MutexAcquireError;
 use crate::store::Config;
 
-pub const EXPERIMENTAL_SCHEMA_VERSION: &str = "0.2-experimental";
-pub const EXPERIMENTAL_STABILITY: &str = "experimental";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ErrorCode {
-    AccessDenied,
-    InvalidArgument,
-    ConfigNotFound,
-    ConfigInvalid,
-    StorageSecurityError,
-    LockConflict,
-    InternalError,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonError {
-    pub code: ErrorCode,
-    pub message: String,
-}
+pub use veyrix_proto::{
+    EXPERIMENTAL_SCHEMA_VERSION, EXPERIMENTAL_STABILITY, EffectiveConfigSummary, ErrorCode,
+    JsonEnvelope, JsonError,
+};
 
 #[derive(Debug, Clone)]
 pub struct CliError {
@@ -55,76 +38,20 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JsonEnvelope<T> {
-    pub schema_version: String,
-    pub stability: String,
-    pub veyrix_version: String,
-    pub generated_at: DateTime<Utc>,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonError>,
-}
-
-impl<T: Serialize> JsonEnvelope<T> {
-    pub fn ok(data: T) -> Self {
-        Self {
-            schema_version: EXPERIMENTAL_SCHEMA_VERSION.to_string(),
-            stability: EXPERIMENTAL_STABILITY.to_string(),
-            veyrix_version: env!("CARGO_PKG_VERSION").to_string(),
-            generated_at: Utc::now(),
-            ok: true,
-            data: Some(data),
-            error: None,
-        }
-    }
-}
-
-impl JsonEnvelope<serde_json::Value> {
-    pub fn err(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            schema_version: EXPERIMENTAL_SCHEMA_VERSION.to_string(),
-            stability: EXPERIMENTAL_STABILITY.to_string(),
-            veyrix_version: env!("CARGO_PKG_VERSION").to_string(),
-            generated_at: Utc::now(),
-            ok: false,
-            data: None,
-            error: Some(JsonError {
-                code,
-                message: message.into(),
-            }),
-        }
-    }
-}
-
 /// 投影到公开只读 `status.json` 的非敏感生效配置摘要（绝不包含凭据、账号、SSID 或路径）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EffectiveConfigSummary {
-    pub enabled: bool,
-    pub reclaim_other_profiles: bool,
-    pub allow_active_disconnect: bool,
-    pub keep_awake_on_ac: bool,
-    pub ignore_profiles_count: usize,
-    pub has_credentials: bool,
-}
-
-impl EffectiveConfigSummary {
-    pub fn from_config(cfg: &Config, has_credentials: bool) -> Self {
-        Self {
-            enabled: cfg.enabled,
-            reclaim_other_profiles: cfg.reclaim_other_profiles,
-            allow_active_disconnect: cfg.allow_active_disconnect,
-            keep_awake_on_ac: cfg.keep_awake_on_ac,
-            ignore_profiles_count: cfg.ignore_profiles.len(),
-            has_credentials,
-        }
+pub fn effective_config_summary(cfg: &Config, has_credentials: bool) -> EffectiveConfigSummary {
+    EffectiveConfigSummary {
+        enabled: cfg.enabled,
+        reclaim_other_profiles: cfg.reclaim_other_profiles,
+        allow_active_disconnect: cfg.allow_active_disconnect,
+        keep_awake_on_ac: cfg.keep_awake_on_ac,
+        ignore_profiles_count: cfg.ignore_profiles.len(),
+        has_credentials,
     }
 }
 
 pub fn print_ok<T: Serialize>(data: T) -> anyhow::Result<()> {
-    let envelope = JsonEnvelope::ok(data);
+    let envelope = JsonEnvelope::ok(data, env!("CARGO_PKG_VERSION"));
     println!("{}", serde_json::to_string_pretty(&envelope)?);
     Ok(())
 }
@@ -163,6 +90,15 @@ fn classify_untyped_error(err: &anyhow::Error) -> ErrorCode {
         }
     }
 
+    if err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<veyrix_fs::FsError>(),
+            Some(veyrix_fs::FsError::UnsafePath)
+        )
+    }) {
+        return ErrorCode::StorageSecurityError;
+    }
+
     let full = format!("{err:#}");
     if full.contains("拒绝访问") || full.contains("Access is denied") {
         ErrorCode::AccessDenied
@@ -185,7 +121,8 @@ fn classify_untyped_error(err: &anyhow::Error) -> ErrorCode {
 
 pub fn print_error(err: &anyhow::Error) {
     let json_err = classify_error(err);
-    let envelope = JsonEnvelope::err(json_err.code, json_err.message);
+    let envelope: JsonEnvelope<serde_json::Value> =
+        JsonEnvelope::err(json_err.code, json_err.message, env!("CARGO_PKG_VERSION"));
     if let Ok(serialized) = serde_json::to_string_pretty(&envelope) {
         println!("{serialized}");
     } else {
@@ -202,7 +139,7 @@ mod tests {
 
     #[test]
     fn json_envelope_marks_experimental_schema_and_version() {
-        let env = JsonEnvelope::ok(serde_json::json!({"ping": true}));
+        let env = JsonEnvelope::ok(serde_json::json!({"ping": true}), env!("CARGO_PKG_VERSION"));
         let val = serde_json::to_value(&env).unwrap();
         assert_eq!(val["schema_version"], EXPERIMENTAL_SCHEMA_VERSION);
         assert_eq!(val["stability"], EXPERIMENTAL_STABILITY);
@@ -224,7 +161,7 @@ mod tests {
             keep_awake_on_ac: true,
             portal_origin: PORTAL_ORIGIN.into(),
         };
-        let summary = EffectiveConfigSummary::from_config(&cfg, true);
+        let summary = effective_config_summary(&cfg, true);
         let serialized = serde_json::to_string(&summary).unwrap();
         assert!(!serialized.contains("SecretCampusSSID"));
         assert!(!serialized.contains("Alice-iPhone"));

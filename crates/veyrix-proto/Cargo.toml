@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 zeroize = { version = "1", features = ["serde"] }
 

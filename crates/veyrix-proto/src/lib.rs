@@ -1,9 +1,11 @@
 //! Versioned messages shared by the Windows service, CLI and desktop host.
 
+mod desktop;
 mod elevated;
 mod history;
 mod reconnect;
 
+pub use desktop::*;
 pub use elevated::*;
 pub use history::*;
 pub use reconnect::*;
